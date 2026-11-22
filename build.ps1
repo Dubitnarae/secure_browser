@@ -26,6 +26,7 @@ if ($v.Build -gt 0) { $ver += ".$($v.Build)" }
 $zip = "dist\YD_Browser_v$ver.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $out -DestinationPath $zip
+& .\verify_release.ps1 -Zip $zip -Base (Split-Path $out)   # stops if the zip is corrupted
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 "$hash  YD_Browser_v$ver.zip" | Set-Content -Path "$zip.sha256" -Encoding ASCII
 Write-Host "Done: $zip"
