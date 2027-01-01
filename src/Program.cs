@@ -14,8 +14,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.1.0")]
 
 namespace YDBrowser
 {
@@ -117,7 +117,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.1", "버전 표기 " + App.Version);
+            Check(App.Version == "2.1.1", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -192,6 +192,8 @@ namespace YDBrowser
 
         static void Window()
         {
+            Check(Native.FreshF11(true, 1000) && !Native.FreshF11(true, 1500) && !Native.FreshF11(true, 1530) && !Native.FreshF11(false, 1600)
+                && Native.FreshF11(true, 1700) && Native.FreshF11(true, 4000) && !Native.FreshF11(false, 4100), "F11 길게 눌러도 한 번만");
             using (var f = new MainForm())
             {
                 var h = f.Handle;

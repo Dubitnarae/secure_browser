@@ -80,8 +80,24 @@ namespace YDBrowser
 
         static HookProc keep;   // 대리자가 GC 로 사라지지 않게
 
-        // PrintScreen 감지: 웹 화면(다른 프로세스)에 포커스가 있어도 알 수 있게 키보드 훅을 따로 스레드에서 돌린다
-        public static void WatchPrintScreen(Action onPress)
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+        static bool f11Down;
+        static uint f11Last;
+
+        // F11 을 새로 누른 것인지 (누르고 있으면 반복해서 오므로 처음 한 번만 true)
+        // 떼는 신호를 놓쳐도 F11 이 먹통이 되지 않게, 1.5초 넘게 조용했으면 새로 누른 것으로 본다
+        public static bool FreshF11(bool down, uint now)
+        {
+            bool fresh = down && (!f11Down || now - f11Last > 1500);
+            f11Down = down;
+            f11Last = now;
+            return fresh;
+        }
+
+        static bool NoModifiers() { return new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C }.All(k => GetAsyncKeyState(k) >= 0); }
+
+        // PrintScreen·F11 감지: 웹 화면(다른 프로세스)에 포커스가 있어도 알 수 있게 키보드 훅을 따로 스레드에서 돌린다
+        public static void WatchKeys(Action onPress, IntPtr main, Action onF11)
         {
             var th = new Thread(() =>
             {
@@ -90,6 +106,14 @@ namespace YDBrowser
                     // PrintScreen 은 누를 때가 아니라 뗄 때만 오는 경우가 있어 둘 다 본다 (0x2C = VK_SNAPSHOT)
                     if (n == 0 && Marshal.ReadInt32(lp) == 0x2C)
                         try { onPress(); } catch (Exception) { }
+                    // F11: 원격 화면이 키를 가져가 전체 화면을 못 끝내는 일이 없게 먼저 받고, 웹 화면으로는 보내지 않는다
+                    if (n == 0 && Marshal.ReadInt32(lp) == 0x7A && GetForegroundWindow() == main && NoModifiers())
+                    {
+                        bool down = (int)wp == 0x100 || (int)wp == 0x104;   // WM_KEYDOWN, WM_SYSKEYDOWN
+                        if (FreshF11(down, (uint)Environment.TickCount))
+                            try { onF11(); } catch (Exception) { }
+                        return (IntPtr)1;
+                    }
                     return CallNextHookEx(IntPtr.Zero, n, wp, lp);
                 };
                 if (SetWindowsHookExW(13, keep, GetModuleHandleW(null), 0) == IntPtr.Zero) return;
@@ -162,6 +186,10 @@ namespace YDBrowser
             BorderStyle = BorderStyle.None, BackColor = Color.White, ForeColor = Ui.Hex("#2c3e50"), Font = new Font("Consolas", 9f) };
         readonly ListBox suggest = new ListBox { Visible = false, IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle };
         readonly List<string> suggestUrls = new List<string>();
+        readonly Label exitFull = new Label { Visible = false, AutoSize = true, BackColor = Ui.Hex("#202124"), ForeColor = Color.White,
+            Cursor = Cursors.Hand, Text = "✕ 전체 화면 끝내기 (F11)" };
+        readonly System.Windows.Forms.Timer fullTimer = new System.Windows.Forms.Timer { Interval = 200 };
+        double fullSince;
         Omnibox omni;
         IconButton backBtn, fwdBtn, reloadBtn;
         ToolStripMenuItem bmBarItem, logItem, protectItem;
@@ -211,6 +239,10 @@ namespace YDBrowser
             protectBand.Height = Ui.S(28);
             protectBand.Click += (s, e) => SetProtection(true);
             Controls.Add(protectBand);
+            exitFull.Padding = new Padding(Ui.S(14), Ui.S(8), Ui.S(14), Ui.S(8));
+            exitFull.Click += (s, e) => { if (fullscreen) ToggleFullscreen(); };
+            fullTimer.Tick += (s, e) => ShowExitFull();
+            Controls.Add(exitFull);
             Controls.Add(suggest);
             suggest.BringToFront();
 
@@ -538,10 +570,10 @@ namespace YDBrowser
                 MessageBox.Show(this, "화면 캡처 방지를 적용하지 못했습니다.\n이 상태에서는 화면이 캡처될 수 있습니다.", "보안 경고",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-            Native.WatchPrintScreen(() =>
+            Native.WatchKeys(() =>
             {
                 if (Native.OurWindowInFront()) BeginInvoke((Action)OnCaptureKey);
-            });
+            }, Handle, () => BeginInvoke((Action)ToggleFullscreen));
             var timer = new System.Windows.Forms.Timer { Interval = Core.CaptureCheckMs };
             timer.Tick += (s, ev) => CheckCaptureTools();
             timer.Start();
@@ -778,7 +810,26 @@ namespace YDBrowser
         bool fullscreen;
         FormWindowState beforeFull;
 
-        void ToggleFullscreen() { SetFullscreen(!fullscreen); }
+        void ToggleFullscreen()
+        {
+            // 웹 페이지가 켠 전체 화면이면 페이지 쪽도 같이 끝낸다 (안 그러면 페이지는 전체 화면인 줄 안다)
+            if (fullscreen && current != null && current.Core != null && current.Core.ContainsFullScreenElement)
+                current.Core.ExecuteScriptAsync("document.exitFullscreen()");
+            SetFullscreen(!fullscreen);
+        }
+
+        // 전체 화면 끝내기 버튼: 시작하고 3초 동안, 그 뒤에는 마우스를 화면 맨 위로 올렸을 때 보인다
+        // 웹 화면 위의 마우스 움직임은 이 창에 오지 않아서 위치를 주기적으로 본다
+        void ShowExitFull()
+        {
+            var p = PointToClient(Cursor.Position);
+            bool near = ClientRectangle.Contains(p) && p.Y < (exitFull.Visible ? exitFull.Bottom + Ui.S(10) : Ui.S(4));
+            bool show = fullscreen && (near || clock.Elapsed.TotalSeconds - fullSince < 3);
+            if (show == exitFull.Visible) return;
+            exitFull.Location = new Point((ClientSize.Width - exitFull.Width) / 2, protectBand.Visible ? protectBand.Height : 0);
+            exitFull.Visible = show;
+            if (show) exitFull.BringToFront();
+        }
 
         void SetFullscreen(bool on)
         {
@@ -798,6 +849,9 @@ namespace YDBrowser
                 FormBorderStyle = FormBorderStyle.Sizable;
                 WindowState = beforeFull;
             }
+            fullSince = clock.Elapsed.TotalSeconds;
+            fullTimer.Enabled = on;
+            ShowExitFull();
         }
 
         void GoHome() { if (current != null) Navigate(current, S("home_url")); }
@@ -1392,7 +1446,7 @@ namespace YDBrowser
             if (c && (code == Keys.OemMinus || code == Keys.Subtract)) return () => Zoom(-0.1);
             if (c && (code == Keys.D0 || code == Keys.NumPad0)) return () => Zoom(0);
             if (none && code == Keys.Escape && findBar.Visible && !omni.Box.Focused) return HideFindBar;
-            if (none && code == Keys.Escape && fullscreen) return () => SetFullscreen(false);
+            if (none && code == Keys.Escape && fullscreen) return ToggleFullscreen;
             return null;
         }
 
