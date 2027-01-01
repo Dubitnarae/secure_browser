@@ -181,11 +181,42 @@ namespace YDBrowser
         {
             EnumThreadWindows(GetCurrentThreadId(), (h, l) =>
             {
-                var s = new StringBuilder(16);
-                GetClassNameW(h, s, s.Capacity);
-                if (s.ToString() == "#32770") EndDialog(h, (IntPtr)2);   // IDCANCEL
+                if (IsSystemBox(h)) EndDialog(h, (IntPtr)2);   // IDCANCEL
                 return true;
             }, IntPtr.Zero);
+        }
+
+        static bool IsSystemBox(IntPtr h) { return HasClass(h, "#32770"); }
+
+        static bool HasClass(IntPtr h, string name)
+        {
+            var s = new StringBuilder(16);
+            GetClassNameW(h, s, s.Capacity);
+            return s.ToString() == name;
+        }
+
+        static HookProc keepBox;   // 대리자가 GC 로 사라지지 않게
+        static WinEventProc keepList;
+        static IntPtr boxHook, listHook;
+
+        // Windows 가 만드는 상자(메시지 상자, 파일 열기·저장)에도 캡처 방지를 건다. 이 스레드에서 뜨는 것만 온다
+        public static void GuardBoxes()
+        {
+            keepBox = (n, wp, lp) =>
+            {
+                if (n == 5 && IsSystemBox(wp)) ProtectWindow(wp);   // HCBT_ACTIVATE: 창을 만든 뒤, 보이기 전
+                return CallNextHookEx(IntPtr.Zero, n, wp, lp);
+            };
+            boxHook = SetWindowsHookExW(5, keepBox, IntPtr.Zero, GetCurrentThreadId());   // WH_CBT
+            // 콤보 상자에서 펼친 목록도 별도 창이다. 활성화되지 않고, 만들 때는 걸리지 않아서 보일 때 건다
+            keepList = (hook, ev, h, obj, child, thread, time) => { if (obj == 0 && HasClass(h, "ComboLBox")) ProtectWindow(h); };
+            listHook = SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, keepList, (uint)Process.GetCurrentProcess().Id, GetCurrentThreadId(), 0);   // EVENT_OBJECT_SHOW
+        }
+
+        public static void UnguardBoxes()
+        {
+            UnhookWindowsHookEx(boxHook);
+            UnhookWinEvent(listHook);
         }
 
         public static bool OurWindowInFront()
@@ -296,12 +327,12 @@ namespace YDBrowser
         string startupNotice;
         bool dataLocked, settingsLocked;   // 시작할 때 못 읽은 파일은 이번 실행 동안 덮어쓰지 않는다
         readonly List<double> engineCrashes = new List<double>();
-        bool restarting, updating, clearing;
+        bool restarting, updating, clearing, updateWaiting;   // updateWaiting: 새 버전 안내가 잠금이 풀리기를 기다리는 중
         bool locked, startPending, askingPaste, askingHttp, askingFile;   // startPending: 잠긴 채 시작해서 아직 탭을 열지 않음
         int pinFails;
         uint pipPid;   // 화면 속 화면을 지켜보는 웹 엔진의 프로세스 번호
         readonly HashSet<string> httpAllowed = new HashSet<string>();   // 암호화 안 된 사이트 중 이번 실행 동안 열기로 한 곳
-        double pinWaitUntil, lastIdleCheck;
+        double pinWaitUntil, lastIdleCheck, nextUpdateCheck;
         readonly System.Windows.Forms.Timer lockTimer = new System.Windows.Forms.Timer { Interval = 250 };   // 잠긴 동안만: 새로 뜬 엔진 창을 닫는다
         public string UpdateStage;   // 창이 닫힌 뒤 바꿔 넣을 새 버전 폴더 (Program.Main 이 처리)
         string savedTabs, saveError;
@@ -839,11 +870,9 @@ namespace YDBrowser
                 if (Native.OurWindowInFront()) BeginInvoke((Action)OnCaptureKey);
             }, Handle, () => BeginInvoke((Action)(() => { if (!locked) ToggleFullscreen(); })));
             var timer = new System.Windows.Forms.Timer { Interval = Core.CaptureCheckMs };
-            timer.Tick += (s, ev) => { CheckIdle(); CheckCaptureTools(); SaveTabs(); SleepTabs(); };
+            timer.Tick += (s, ev) => { CheckIdle(); CheckCaptureTools(); SaveTabs(); SleepTabs(); DailyUpdateCheck(); };
             timer.Start();
             CheckCaptureTools();
-            if (B("check_updates") && S("last_update_check") != DateTime.Now.ToString("yyyy-MM-dd"))
-                WhenUnlocked(() => CheckForUpdates(false));
             lockTimer.Tick += (s, ev) => CloseEngineWindows();
             try
             {
@@ -921,7 +950,7 @@ namespace YDBrowser
                 if (a.IsUserInitiated) t.DeniedHttp = false;
                 OnLoadProgress(t, 15);
             };
-            c.DOMContentLoaded += (s, a) => { if (B("file_warning") && Core.IsAiSite(t.Url)) c.ExecuteScriptAsync(DropScript); };
+            c.DOMContentLoaded += (s, a) => { if (B("file_warning") && IsAiSite(t)) c.ExecuteScriptAsync(DropScript); };
             c.GetDevToolsProtocolEventReceiver("Page.fileChooserOpened").DevToolsProtocolEventReceived += (s, a) => BeginInvoke((Action)(() => AskFile(t, a.ParameterObjectAsJson)));
             BlockRequests(t, c, e);
             c.ContentLoading += (s, a) => OnLoadProgress(t, 60);
@@ -989,7 +1018,7 @@ namespace YDBrowser
                 var drop = new HashSet<string> { "inspectElement", "webCapture" };
                 if (B("block_pip")) drop.UnionWith(new[] { "pictureInPciture", "pictureInPicture" });   // 앞의 것은 엔진의 오타
                 for (int i = a.MenuItems.Count - 1; i >= 0; i--) if (drop.Contains(a.MenuItems[i].Name)) a.MenuItems.RemoveAt(i);   // Remove(item) 은 아무것도 빼지 않는다
-                if ((B("paste_warning") || B("file_warning")) && Core.IsAiSite(t.Url)) GuardPasteMenu(t, e, a.MenuItems);
+                if ((B("paste_warning") || B("file_warning")) && IsAiSite(t)) GuardPasteMenu(t, e, a.MenuItems);
             };
             c.Find.MatchCountChanged += (s, a) => { if (t == current) UpdateFindCount(); };
             c.Find.ActiveMatchIndexChanged += (s, a) => { if (t == current) UpdateFindCount(); };
@@ -1430,21 +1459,39 @@ namespace YDBrowser
         // Ctrl+Shift+Delete: 방문 기록, 캐시, 쿠키를 삭제. 저장한 비밀번호 등은 따로 물어본다
         async void ClearBrowsingData()
         {
-            if (MessageBox.Show(this, "방문 기록, 캐시, 쿠키(로그인 정보)를 모두 삭제할까요?\n북마크와 설정은 유지됩니다.", "인터넷 사용 기록 삭제",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            bool all = MessageBox.Show(this, "저장한 비밀번호, 자동 완성, 사이트 권한(카메라·마이크 등)도 삭제할까요?\n'아니요'를 누르면 그대로 남습니다.", "인터넷 사용 기록 삭제",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
-            if (locked) return;   // '아니요'가 아니라 자동으로 잠기며 닫혔다
+            bool all, logs;
+            using (var d = new Dialog("인터넷 사용 기록 삭제") { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(Ui.S(10)) })
+            {
+                var g = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+                var secrets = new CheckBox { Text = "저장한 비밀번호, 자동 완성, 사이트 권한(카메라·마이크 등)도 삭제", AutoSize = true };
+                var log = new CheckBox { Text = "보안 로그도 삭제 (사이트 이름과 내려받은 파일 이름이 적혀 있습니다)", AutoSize = true };
+                var ok = new Button { Text = "삭제", DialogResult = DialogResult.OK, AutoSize = true };
+                var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
+                var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Anchor = AnchorStyles.Right };
+                buttons.Controls.AddRange(new Control[] { cancel, ok });
+                g.Controls.AddRange(new Control[] { new Label { Text = "방문 기록, 캐시, 쿠키(로그인 정보)를 모두 삭제합니다.\n북마크와 설정은 유지됩니다.", AutoSize = true, Margin = new Padding(Ui.S(3), Ui.S(3), Ui.S(3), Ui.S(10)) }, secrets, log, buttons });
+                d.Controls.Add(g);
+                d.AcceptButton = ok;
+                d.CancelButton = cancel;
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                all = secrets.Checked;
+                logs = log.Checked;
+            }
             clearing = true;
-            try { await ClearData(all); }
+            try { await ClearData(all, logs); }
             finally { clearing = false; }
         }
 
-        async Task ClearData(bool all)
+        async Task ClearData(bool all, bool logs)
         {
             history.Clear();
             closedTabs.Clear();
             var failed = new List<string>();
+            if (logs)
+            {
+                logView.Clear();
+                if (!Core.DeleteLogs(logFile)) failed.Add("보안 로그");
+            }
             if (!SaveData()) failed.Add("방문 기록");
             try
             {
@@ -1473,7 +1520,7 @@ namespace YDBrowser
                 FlashAlert("지우지 못한 것이 있습니다: " + string.Join(", ", failed) + ". 프로그램을 다시 시작한 뒤 한 번 더 삭제하세요.", 10000);
                 return;
             }
-            AddLog("인터넷 사용 기록 삭제 (방문 기록, 캐시, 쿠키" + (all ? ", 비밀번호, 자동 완성, 권한" : "") + ")");
+            AddLog("인터넷 사용 기록 삭제 (방문 기록, 캐시, 쿠키" + (all ? ", 비밀번호, 자동 완성, 권한" : "") + (logs ? ", 지난 보안 로그" : "") + ")");
             ShowMessage("인터넷 사용 기록을 삭제했습니다.", 3000);
         }
 
@@ -2043,7 +2090,7 @@ namespace YDBrowser
                     var clear = new Button { Text = "기록 전체 삭제", AutoSize = true };
                     clear.Click += (s, e) =>
                     {
-                        if (MessageBox.Show(d, "방문 기록을 모두 삭제할까요?", "기록 삭제", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+                        if (MessageBox.Show(d, "방문 기록을 모두 삭제할까요?\n\n쿠키와 보안 로그까지 지우려면 ⋮ 메뉴의 '인터넷 사용 기록 삭제'를 쓰세요.", "기록 삭제", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
                         history.Clear();
                         bool saved = SaveData();
                         fill();
@@ -2569,6 +2616,8 @@ namespace YDBrowser
             else Navigate(t, url);
         }
 
+        bool IsAiSite(Tab t) { return Core.IsAiSite(t.Url, ((object[])Settings["ai_sites"]).OfType<string>()); }
+
         // ---------- AI 사이트 파일 첨부 경고 ----------
         // 파일 고르기 창은 엔진이 열기 전에 알려 준다. 끌어다 놓기는 엔진이 알려 주지 않아 페이지 안에서 묻는다 (지정 단어 같은 것은 페이지에 넘기지 않는다)
         const string DropScript = "if(!window.__ydDrop){window.__ydDrop=1;addEventListener('drop',e=>{const n=e.dataTransfer?e.dataTransfer.files.length:0;" +
@@ -2577,9 +2626,10 @@ namespace YDBrowser
         // AI 사이트에 있는 동안만 파일 고르기를 가로챈다
         async void GuardFiles(Tab t)
         {
-            bool on = B("file_warning") && Core.IsAiSite(t.Url);
+            bool on = B("file_warning") && IsAiSite(t);
             if (on == t.AskFiles) return;
             t.AskFiles = on;
+            if (on) { var _ = t.Core.ExecuteScriptAsync(DropScript); }   // 이미 열려 있는 페이지를 설정에서 더했을 때
             await InterceptFiles(t, on);
         }
 
@@ -2638,7 +2688,7 @@ namespace YDBrowser
         // 붙여 넣기 전에 물어봐야 하면 묻는 동작 (허락하면 붙여 넣는 것까지), 그냥 붙여 넣어도 되면 null
         Action HoldPaste(Tab t, string command)
         {
-            if (t == null || t.Core == null || !Core.IsAiSite(t.Url)) return null;
+            if (t == null || t.Core == null || !IsAiSite(t)) return null;
             var risks = new List<string>();
             if (B("file_warning") && Native.IsClipboardFormatAvailable(15)) risks.Add("파일 (내용은 검사하지 못합니다)");   // CF_HDROP: 탐색기에서 복사한 파일
             if (B("paste_warning")) try
@@ -2702,6 +2752,16 @@ namespace YDBrowser
         }
 
         // ---------- 업데이트 ----------
+        // 켜 둔 동안에도 하루 한 번. 쓰고 있지 않거나 전체 화면이거나 다른 창이 떠 있으면 미룬다
+        void DailyUpdateCheck()
+        {
+            double now = clock.Elapsed.TotalSeconds;
+            if (updateWaiting || !B("check_updates") || S("last_update_check") == DateTime.Now.ToString("yyyy-MM-dd") || now < nextUpdateCheck) return;
+            if (locked || fullscreen || !CanFocus || !Native.OurWindowInFront()) return;
+            nextUpdateCheck = now + 3600;   // 인터넷이 안 되면 한 시간 뒤에 다시
+            CheckForUpdates(false);
+        }
+
         public void CheckForUpdates(bool manual)
         {
             if (updating) return;
@@ -2746,7 +2806,12 @@ namespace YDBrowser
                 var answer = MessageBox.Show(this, "새 버전 " + tag + " 이(가) 나왔습니다. (현재 v" + App.Version + ")\n\n" + body + "\n\n" +
                     (urls != null ? "지금 업데이트할까요?\n'확인'을 누르면 프로그램이 꺼졌다가 새 버전으로 다시 켜집니다. 웹 페이지에 쓰던 글은 사라지니 먼저 저장하세요." : "다운로드 페이지를 열까요?"),
                     "새 버전이 있습니다", MessageBoxButtons.OKCancel, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2);   // 저절로 뜨는 창이라 글을 치던 키(Enter·Y)로 승낙되지 않게
-                if (locked && !manual) { WhenUnlocked(() => OnUpdateReply(r, false)); return; }   // 답한 것이 아니라 자동으로 잠기며 닫혔다
+                if (locked && !manual)   // 답한 것이 아니라 자동으로 잠기며 닫혔다
+                {
+                    updateWaiting = true;
+                    WhenUnlocked(() => { updateWaiting = false; OnUpdateReply(r, false); });
+                    return;
+                }
                 if (answer != DialogResult.OK) return;
                 if (urls != null) InstallUpdate(urls, page);
                 else OpenReleasePage(page);
@@ -2991,7 +3056,7 @@ namespace YDBrowser
 
     class SettingsDialog : Dialog
     {
-        readonly TextBox home, words;
+        readonly TextBox home, words, aiSites;
         readonly ComboBox engine, startMode, capture, tracking, lockTime, sleep, theme;
         readonly CheckedListBox allow;
         readonly CheckBox saveHistory, allowDownloads, blur, checkUpdates, pasteWarning, adblock, blockPip, httpWarning, fileWarning;
@@ -3047,6 +3112,8 @@ namespace YDBrowser
             var folder = new Button { Text = "저장 폴더 열기 (설정·로그 위치)", AutoSize = true };
             folder.Click += (x, e) => w.OpenDataFolder();
             row("", folder);
+            aiSites = SiteBox(s["ai_sites"]);
+            row("더할 AI 사이트\n(한 줄에 하나)", aiSites);   // 오른쪽에 두면 창이 길어져 작은 화면에서 '저장'이 잘린다
 
             g = right;
             lockTime = Combo(Core.LockTimes, (string)s["lock_minutes"]);
@@ -3087,6 +3154,13 @@ namespace YDBrowser
 
             columns.Controls.Add(new Label { Text = App.Name + " v" + App.Version + "\n개발자: " + App.Author, AutoSize = true, ForeColor = Ui.Hex("#636e72"), Margin = new Padding(Ui.S(4), Ui.S(10), Ui.S(4), Ui.S(4)) });
             var ok = new Button { Text = "저장", DialogResult = DialogResult.OK, AutoSize = true };
+            ok.Click += (x, e) =>
+            {
+                string wrong = Lines(aiSites).FirstOrDefault(line => Core.SiteName(line) == "");
+                if (wrong == null) return;
+                DialogResult = DialogResult.None;
+                MessageBox.Show(this, "'더할 AI 사이트'에 주소가 아닌 것이 있습니다.\n\n" + Core.Shorten(wrong, 100) + "\n\nexample.com 처럼 적어 주세요. 회사 안 서버는 http://이름 처럼 적습니다.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            };
             var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
             var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
             buttons.Controls.Add(cancel);
@@ -3096,6 +3170,15 @@ namespace YDBrowser
             AcceptButton = ok;
             CancelButton = cancel;
         }
+
+        // 점이 없는 이름(회사 안 서버)은 http:// 를 붙여 보여 준다. 그래야 다시 저장할 때도 주소로 읽힌다
+        static TextBox SiteBox(object saved)
+        {
+            return new TextBox { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, Width = Ui.S(280), Height = Ui.S(60),
+                Lines = ((object[])saved).OfType<string>().Select(x => x.Contains(".") ? x : "http://" + x).ToArray() };
+        }
+
+        static IEnumerable<string> Lines(TextBox box) { return box.Lines.Select(x => x.Trim()).Where(x => x != ""); }
 
         public Dictionary<string, object> Values()
         {
@@ -3112,7 +3195,8 @@ namespace YDBrowser
                 { "lock_minutes", Key(Core.LockTimes, lockTime) }, { "tracking_prevention", Key(Core.TrackingLevels, tracking) },
                 { "tab_sleep_minutes", Key(Core.SleepTimes, sleep) }, { "theme", Key(Core.Themes, theme) }, { "adblock", adblock.Checked }, { "block_pip", blockPip.Checked },
                 { "http_warning", httpWarning.Checked }, { "file_warning", fileWarning.Checked },
-                { "paste_warning", pasteWarning.Checked }, { "paste_words", words.Lines.Select(x => x.Trim()).Where(x => x != "").Distinct().ToArray<object>() },
+                { "paste_warning", pasteWarning.Checked }, { "paste_words", Lines(words).Distinct().ToArray<object>() },
+                { "ai_sites", Lines(aiSites).Select(Core.SiteName).Distinct().ToArray<object>() },
             };
         }
     }

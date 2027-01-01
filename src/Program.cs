@@ -18,8 +18,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("안길")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.9.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.9.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.10.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.10.0.0")]
 
 namespace YDBrowser
 {
@@ -56,7 +56,13 @@ namespace YDBrowser
             catch (Exception) { try { SetProcessDPIAware(); } catch (Exception) { } }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            if (args.Contains("--selftest")) return SelfTest.Run();
+            Native.GuardBoxes();
+            try { return args.Contains("--selftest") ? SelfTest.Run() : Start(); }
+            finally { Native.UnguardBoxes(); }
+        }
+
+        static int Start()
+        {
             // 처리되지 않은 오류는 error.log 에 남기고, 프로그램이 갑자기 꺼지지 않게 한다
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             Application.ThreadException += (s, e) => Core.LogError(e.Exception);
@@ -131,6 +137,7 @@ namespace YDBrowser
     static class SelfTest
     {
         [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string cls, string title);
         static int fails;
         static readonly StringBuilder log = new StringBuilder();
 
@@ -182,8 +189,8 @@ namespace YDBrowser
 
         static void VersionsAndIcon()
         {
-            Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.9", "버전 표기 " + App.Version);
+            Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.10", "2.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
+            Check(App.Version == "2.10", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -294,8 +301,12 @@ namespace YDBrowser
                 && f("378282246310005") == "카드번호" && f("3782 822463 10005") == "카드번호" && f("4111\u00a01111\u00a01111\u00a01111") == "카드번호", "카드번호");
             Check(f("4111 1111 1111 1112") == "" && f("41111111111111111") == "" && f("010-1234-5678") == "" && f("1735689600000") == "", "카드번호가 아닌 것");
             Check(f("이것은 프로젝트k 자료") == "지정 단어" && f("보통 글") == "", "지정 단어 (대소문자 무시, 빈 단어 무시)");
-            Check(Core.IsAiSite("https://chatgpt.com/c/1") && Core.IsAiSite("https://www.perplexity.ai/") && Core.IsAiSite("https://CLAUDE.ai./new")
-                && !Core.IsAiSite("https://notclaude.ai/") && !Core.IsAiSite("https://claude.ai.evil.com/") && !Core.IsAiSite("https://www.google.com/") && !Core.IsAiSite("about:blank") && !Core.IsAiSite(""), "AI 사이트 구분");
+            Func<string, bool> ai = u => Core.IsAiSite(u, new[] { "my.example.com", "" });
+            Check(ai("https://chatgpt.com/c/1") && ai("https://www.perplexity.ai/") && ai("https://CLAUDE.ai./new") && ai("https://a.my.example.com/")
+                && !ai("https://notclaude.ai/") && !ai("https://claude.ai.evil.com/") && !ai("https://www.google.com/") && !ai("https://example.com/") && !ai("about:blank") && !ai(""), "AI 사이트 구분");
+            Check(Core.SiteName("https://www.Example.com:8080/chat?q=1") == "example.com" && Core.SiteName("192.168.0.5:3000") == "192.168.0.5" && Core.SiteName("localhost:3000") == "localhost" && Core.SiteName("http://ai-server:3000") == "ai-server" && Core.SiteName("ai-server") == "" && Core.SiteName("http://") == ""
+                && Core.IsAiSite("http://[::1]:3000/a", new[] { Core.SiteName("http://[::1]:3000") }) && Core.SiteName("한글.com") == "xn--bj0bj06e.com"
+                && Core.SiteName("뤼튼") == "" && Core.SiteName("my ai.com") == "" && Core.SiteName("*.a.com") == "" && Core.SiteName("") == "" && Core.SiteName("a..com") == "", "설정에 적은 사이트 이름");
         }
 
         static void Http()
@@ -449,6 +460,9 @@ namespace YDBrowser
             }
             var names = new HashSet<string>(Directory.GetFiles(d).Select(Path.GetFileName));
             Check(names.Contains("log.1") && names.Contains("log.2") && names.Contains("log.3") && !names.Contains("log.4"), "지난 파일은 3개까지만");
+            using (new FileStream(p + ".2", FileMode.Open, FileAccess.Read, FileShare.Read))
+                Check(!Core.DeleteLogs(p) && Directory.GetFiles(d).Length == 1, "잠긴 로그는 못 지웠다고 알림");
+            Check(Core.DeleteLogs(p) && Directory.GetFiles(d).Length == 0 && Core.DeleteLogs(p), "지난 로그까지 모두 삭제");
             Directory.Delete(d, true);
         }
 
@@ -488,6 +502,22 @@ namespace YDBrowser
                 Native.ProtectOn = true;
                 Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a != 0, "캡처 방지 다시 켜기");
             }
+            // 메시지 상자는 Windows 가 만드는 창이라 GuardBoxes 가 걸어 준다
+            uint box = 0;
+            bool shown = false;
+            using (var t = new System.Windows.Forms.Timer { Interval = 50 })
+            {
+                t.Tick += (s, e) =>
+                {
+                    var b = FindWindowW("#32770", "안길 자체 시험");
+                    if (b == IntPtr.Zero) return;
+                    shown = GetWindowDisplayAffinity(b, out box);
+                    Native.CancelMessageBoxes();
+                };
+                t.Start();
+                MessageBox.Show("저절로 닫힙니다.", "안길 자체 시험", MessageBoxButtons.YesNo);
+            }
+            Check(shown && box != 0, "메시지 상자에도 캡처 방지");
         }
     }
 }

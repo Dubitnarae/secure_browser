@@ -74,7 +74,7 @@ namespace YDBrowser
                 { "blur_on_inactive", false }, { "show_bookmark_bar", true }, { "check_updates", true },
                 { "last_update_check", "" }, { "capture_tool_allow", new object[0] },   // 감지해도 알리지 않을 프로그램 이름들
                 { "tracking_prevention", "balanced" }, { "lock_pin", "" }, { "lock_minutes", "5" },   // lock_pin: HashPin 결과, 빈 글자면 잠금 안 씀
-                { "paste_warning", true }, { "paste_words", new object[0] }, { "tab_sleep_minutes", "60" },
+                { "paste_warning", true }, { "paste_words", new object[0] }, { "ai_sites", new object[0] }, { "tab_sleep_minutes", "60" },
                 { "theme", "auto" }, { "adblock", true }, { "adblock_allow", new object[0] },
                 { "block_pip", true }, { "http_warning", true }, { "file_warning", true },   // adblock_allow: 광고를 막지 않을 사이트들
             };
@@ -157,7 +157,6 @@ namespace YDBrowser
         }
 
         // ---------------------------------------------------------------- AI 사이트 붙여넣기 검사
-        // shortcut: 목록에 없는 AI 사이트는 검사하지 않음, 요청이 있으면 설정에서 더할 수 있게
         static readonly string[] AiSites =
         {
             "chatgpt.com", "openai.com", "claude.ai", "gemini.google.com", "aistudio.google.com", "notebooklm.google.com",
@@ -165,7 +164,18 @@ namespace YDBrowser
             "poe.com", "mistral.ai", "meta.ai", "genspark.ai", "manus.im", "kimi.com", "qwen.ai", "you.com", "character.ai", "wrtn.ai", "clova-x.naver.com",
         };
 
-        public static bool IsAiSite(string url) { return HostIn(url, AiSites); }
+        // more: 설정에서 더한 사이트
+        public static bool IsAiSite(string url, IEnumerable<string> more) { return HostIn(url, AiSites) || HostIn(url, more); }
+
+        // 설정에 적은 글에서 사이트 이름만 (https://www.example.com/a → example.com). 주소가 아니면 빈 글자
+        public static string SiteName(string text)
+        {
+            string host = HostOf(HasScheme(text) ? text : "https://" + text);
+            try { host = new System.Globalization.IdnMapping().GetAscii(host); }   // 웹 엔진은 한글 주소를 xn-- 꼴로 알려 준다
+            catch (ArgumentException) { return ""; }
+            if (host.StartsWith("www.")) host = host.Substring(4);
+            return host.Contains(".") || host == "localhost" || HasScheme(text) ? host : "";   // 사이트 이름만 적은 것(뤼튼)은 받지 않는다
+        }
 
         // 주소의 호스트가 목록에 있는 것이거나 그 아래 것인지
         public static bool HostIn(string url, IEnumerable<string> domains)
@@ -565,6 +575,17 @@ namespace YDBrowser
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+        }
+
+        // 지난 로그까지 모두 지운다. 하나라도 못 지우면 false
+        public static bool DeleteLogs(string path)
+        {
+            bool done = true;
+            foreach (string f in new[] { path }.Concat(Enumerable.Range(1, LogKeep).Select(i => path + "." + i)))
+                try { Retry(() => { File.Delete(f); return true; }); }
+                catch (IOException) { done = false; }
+                catch (UnauthorizedAccessException) { done = false; }
+            return done;
         }
 
         public static string Now() { return DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"); }
