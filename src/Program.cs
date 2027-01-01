@@ -18,8 +18,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.4.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.5.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.5.0.0")]
 
 namespace YDBrowser
 {
@@ -143,7 +143,7 @@ namespace YDBrowser
             var tests = new Dictionary<string, Action>
             {
                 { "주소창 입력 해석", Resolve }, { "버전·연결 표시", VersionsAndIcon }, { "암호화 저장", Store }, { "잠긴 파일", LockedFiles },
-                { "설정 검사", SettingsCheck }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan },
+                { "설정 검사", SettingsCheck }, { "잠금 PIN", Pin }, { "AI 붙여넣기 검사", Paste }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan },
                 { "웹 엔진", Engine }, { "화면·단축키", Window },
             };
             foreach (var t in tests)
@@ -181,7 +181,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.4", "버전 표기 " + App.Version);
+            Check(App.Version == "2.5", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -256,6 +256,36 @@ namespace YDBrowser
             Directory.Delete(d, true);
         }
 
+        static void Pin()
+        {
+            string h = Core.HashPin("1234");
+            Check(Core.CheckPin(h, "1234") && !Core.CheckPin(h, "1235") && !Core.CheckPin(h, ""), "PIN 맞고 틀림");
+            Check(!h.Contains("1234:") && Core.HashPin("1234") != h, "원문을 저장하지 않음, 같은 PIN 도 값이 다름");
+            Check(!Core.CheckPin("", "") && !Core.CheckPin("x", "x") && !Core.CheckPin("1:!!:!!", "1") && !Core.CheckPin("0:AAAAAAAAAAA=:AA==", "1"), "깨진 값은 열리지 않음");
+            string d = TempDir();
+            File.WriteAllText(Path.Combine(d, "settings.json"), Core.Js.Serialize(new Dictionary<string, object> { { "lock_pin", h }, { "lock_minutes", "7" } }));
+            using (var f = new MainForm(d))
+            {
+                Check((string)f.Settings["lock_pin"] == h && (string)f.Settings["lock_minutes"] == "5", "설정 읽기, 없는 시간은 기본값");
+                f.Lock("시험");
+                Check(!f.HasShortcut(Keys.Control | Keys.T) && !f.HasShortcut(Keys.Control | Keys.H) && !f.HasShortcut(Keys.F5), "잠긴 동안 단축키 막음");
+            }
+            Directory.Delete(d, true);
+        }
+
+        static void Paste()
+        {
+            Func<string, string> f = s => string.Join(",", Core.FindSensitive(s, new[] { "프로젝트K", "" }));
+            Check(f("번호 900101-1234567 입니다") == "주민등록번호" && f("0001013234567") == "주민등록번호" && f("900101 - 5234567") == "주민등록번호", "주민등록번호");
+            Check(f("901301-1234567") == "" && f("900101-9234567") == "" && f("1900101-1234567") == "" && f("900101-12345678") == "" && f("900101-1******") == "", "주민등록번호가 아닌 것");
+            Check(f("4111 1111 1111 1111 12/27") == "카드번호" && f("2027 4111-1111-1111-1111") == "카드번호" && f("2027 4111 1111 1111 1111") == "카드번호"
+                && f("378282246310005") == "카드번호" && f("3782 822463 10005") == "카드번호" && f("4111\u00a01111\u00a01111\u00a01111") == "카드번호", "카드번호");
+            Check(f("4111 1111 1111 1112") == "" && f("41111111111111111") == "" && f("010-1234-5678") == "" && f("1735689600000") == "", "카드번호가 아닌 것");
+            Check(f("이것은 프로젝트k 자료") == "지정 단어" && f("보통 글") == "", "지정 단어 (대소문자 무시, 빈 단어 무시)");
+            Check(Core.IsAiSite("https://chatgpt.com/c/1") && Core.IsAiSite("https://www.perplexity.ai/") && Core.IsAiSite("https://CLAUDE.ai./new")
+                && !Core.IsAiSite("https://notclaude.ai/") && !Core.IsAiSite("https://claude.ai.evil.com/") && !Core.IsAiSite("https://www.google.com/") && !Core.IsAiSite("about:blank") && !Core.IsAiSite(""), "AI 사이트 구분");
+        }
+
         static byte[] Zip(params string[] names)
         {
             var ms = new MemoryStream();
@@ -319,6 +349,9 @@ namespace YDBrowser
                 f.TabList.Add(new Tab { Pending = "https://a.com/" });
                 f.SaveTabs();
                 Check(((object[])saved()).SequenceEqual(new object[] { "https://a.com/" }), "열린 탭 저장");
+                f.TabList.Add(new Tab(true) { Pending = "https://secret.com/" });
+                f.SaveTabs();
+                Check(((object[])saved()).SequenceEqual(new object[] { "https://a.com/" }), "시크릿 탭은 저장하지 않음");
                 f.Settings["save_history"] = false;
                 f.SaveTabs();
                 Check(saved() == null, "기록 저장을 끄면 탭도 저장하지 않음");
@@ -372,6 +405,7 @@ namespace YDBrowser
                     && f.HasShortcut(Keys.Control | Keys.D9) && f.HasShortcut(Keys.Alt | Keys.Left), "단축키 연결");
                 Check(f.HasShortcut(Keys.Control | Keys.S) && f.HasShortcut(Keys.Control | Keys.P) && f.HasShortcut(Keys.Control | Keys.U)
                     && f.HasShortcut(Keys.Control | Keys.J), "저장·인쇄·소스 보기·다운로드 목록");
+                Check(f.HasShortcut(Keys.Control | Keys.Shift | Keys.N) && f.HasShortcut(Keys.Control | Keys.Shift | Keys.L), "시크릿 탭·화면 잠금");
                 uint a;
                 Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a != 0, "캡처 방지 적용");
                 Native.ProtectOn = false;

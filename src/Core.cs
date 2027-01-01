@@ -42,6 +42,15 @@ namespace YDBrowser
         {
             { "home", "시작 페이지" }, { "last", "마지막 탭 복원" },
         };
+        public static readonly Dictionary<string, string> TrackingLevels = new Dictionary<string, string>
+        {
+            { "none", "끔" }, { "basic", "기본" }, { "balanced", "균형 (권장)" }, { "strict", "엄격 (안 되는 사이트가 생길 수 있음)" },
+        };
+        // 키는 분
+        public static readonly Dictionary<string, string> LockTimes = new Dictionary<string, string>
+        {
+            { "0", "자동으로 잠그지 않음" }, { "1", "1분" }, { "5", "5분" }, { "10", "10분" }, { "30", "30분" },
+        };
 
         public static Dictionary<string, object> DefaultSettings()
         {
@@ -52,6 +61,8 @@ namespace YDBrowser
                 { "downloads", true }, { "permissions_reset", false }, { "save_history", true }, { "capture_tool_action", "warn" },
                 { "blur_on_inactive", false }, { "show_bookmark_bar", true }, { "check_updates", true },
                 { "last_update_check", "" }, { "capture_tool_allow", new object[0] },   // 감지해도 알리지 않을 프로그램 이름들
+                { "tracking_prevention", "balanced" }, { "lock_pin", "" }, { "lock_minutes", "5" },   // lock_pin: HashPin 결과, 빈 글자면 잠금 안 씀
+                { "paste_warning", true }, { "paste_words", new object[0] },
             };
         }
 
@@ -78,7 +89,86 @@ namespace YDBrowser
             if (!SearchEngines.ContainsKey((string)s["search_engine"])) s["search_engine"] = "google";
             if (!CaptureActions.ContainsKey((string)s["capture_tool_action"])) s["capture_tool_action"] = "warn";
             if (!StartModes.ContainsKey((string)s["start_mode"])) s["start_mode"] = "home";
+            if (!TrackingLevels.ContainsKey((string)s["tracking_prevention"])) s["tracking_prevention"] = "balanced";
+            if (!LockTimes.ContainsKey((string)s["lock_minutes"])) s["lock_minutes"] = "5";
             return s;
+        }
+
+        // ---------------------------------------------------------------- 화면 잠금 PIN
+        public const int PinMin = 4, PinRounds = 200000;
+
+        // PIN 원문 대신 "반복 횟수:소금:해시" 를 저장한다
+        public static string HashPin(string pin)
+        {
+            var salt = new byte[16];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(salt);
+            return PinRounds + ":" + Convert.ToBase64String(salt) + ":" + Convert.ToBase64String(Derive(pin, salt, PinRounds));
+        }
+
+        static byte[] Derive(string pin, byte[] salt, int rounds)
+        {
+            using (var k = new Rfc2898DeriveBytes(pin, salt, rounds, HashAlgorithmName.SHA256)) return k.GetBytes(32);
+        }
+
+        // 저장된 값이 깨졌으면 맞지 않은 것으로 본다 (잠긴 채로 둔다)
+        public static bool CheckPin(string stored, string pin)
+        {
+            try
+            {
+                var a = stored.Split(':');
+                return Convert.FromBase64String(a[2]).SequenceEqual(Derive(pin, Convert.FromBase64String(a[1]), int.Parse(a[0])));
+            }
+            catch (Exception e)
+            {
+                if (e is FormatException || e is ArgumentException || e is IndexOutOfRangeException || e is OverflowException) return false;
+                throw;
+            }
+        }
+
+        // ---------------------------------------------------------------- AI 사이트 붙여넣기 검사
+        // shortcut: 목록에 없는 AI 사이트는 검사하지 않음, 요청이 있으면 설정에서 더할 수 있게
+        static readonly string[] AiSites =
+        {
+            "chatgpt.com", "openai.com", "claude.ai", "gemini.google.com", "aistudio.google.com", "notebooklm.google.com",
+            "copilot.microsoft.com", "copilot.cloud.microsoft", "m365.cloud.microsoft", "perplexity.ai", "grok.com", "x.ai", "deepseek.com",
+            "poe.com", "mistral.ai", "meta.ai", "genspark.ai", "manus.im", "kimi.com", "qwen.ai", "you.com", "character.ai", "wrtn.ai", "clova-x.naver.com",
+        };
+
+        public static bool IsAiSite(string url)
+        {
+            Uri u;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
+            string host = u.Host.TrimEnd('.').ToLowerInvariant();
+            return AiSites.Any(d => host == d || host.EndsWith("." + d));
+        }
+
+        // 2020년 10월부터 발급된 번호는 검증 숫자가 없어 생년월일과 성별 자리만 본다
+        static readonly Regex JuminRe = new Regex(@"(?<![0-9])[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])[ \u00A0]?[-\u2010-\u2015\u2212]?[ \u00A0]?[1-8][0-9]{6}(?![0-9])");
+        static readonly Regex CardRe = new Regex(@"(?<![0-9])([2-69][0-9]{3}([- \u00A0\u2010-\u2015]?)[0-9]{4}\2[0-9]{4}\2[0-9]{4}|3[47][0-9]{2}([- \u00A0\u2010-\u2015]?)[0-9]{6}\3[0-9]{5})(?![0-9])");
+
+        // 붙여 넣을 글에 든 민감한 내용의 종류 (없으면 빈 목록). 찾은 값 자체는 돌려주지 않는다
+        public static List<string> FindSensitive(string text, IEnumerable<string> words)
+        {
+            var found = new List<string>();
+            if (JuminRe.IsMatch(text)) found.Add("주민등록번호");
+            for (var m = CardRe.Match(text); m.Success; m = CardRe.Match(text, m.Index + 1))   // 앞의 다른 숫자와 묶여 놓치지 않게 한 글자씩 옮겨 가며
+                if (Luhn(m.Value)) { found.Add("카드번호"); break; }
+            if (words.Any(w => w != "" && text.IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0)) found.Add("지정 단어");
+            return found;
+        }
+
+        // 카드번호 끝자리 검증
+        static bool Luhn(string s)
+        {
+            int sum = 0, n = 0;
+            foreach (char c in s.Reverse())
+            {
+                if (c < '0' || c > '9') continue;
+                int d = c - '0';
+                if (n++ % 2 == 1 && (d *= 2) > 9) d -= 9;
+                sum += d;
+            }
+            return sum % 10 == 0;
         }
 
         public static void SaveSettings(string path, Dictionary<string, object> s)

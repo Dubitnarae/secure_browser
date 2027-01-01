@@ -164,8 +164,9 @@ namespace YDBrowser
             for (int i = 0; i < Tabs.Count; i++)
             {
                 var r = TabRect(i);
-                if (i == Current || i == hover)
-                    using (var b = new SolidBrush(i == Current ? Color.White : Ui.Hex("#eceff3")))
+                bool dark = Tabs[i].Private;   // 시크릿 탭은 어두운 색
+                if (i == Current || i == hover || dark)
+                    using (var b = new SolidBrush(dark ? Ui.Hex(i == Current ? "#3c4043" : i == hover ? "#6b6f74" : "#80868b") : i == Current ? Color.White : Ui.Hex("#eceff3")))
                     using (var p = Ui.Round(r, Ui.S(9), true)) g.FillPath(b, p);
                 int x = r.X + Ui.S(10);
                 var t = Tabs[i];
@@ -178,14 +179,14 @@ namespace YDBrowser
                 }
                 int right = ShowClose(i) ? CloseRect(i).Left - Ui.S(2) : r.Right - Ui.S(6);
                 TextRenderer.DrawText(g, t.Title, Font, new Rectangle(x, r.Top, Math.Max(0, right - x), r.Height),
-                    i == Current ? Ui.Text : Ui.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                    dark ? Color.White : i == Current ? Ui.Text : Ui.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
                 if (ShowClose(i))
                 {
                     var c = CloseRect(i);
                     if (i == hover && hoverClose)
                         using (var b = new SolidBrush(Ui.Hex("#cfd2d7"))) g.FillEllipse(b, c);
                     using (var f = new Font("Segoe UI Symbol", 7f))
-                        TextRenderer.DrawText(g, "✕", f, c, Ui.Sub, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                        TextRenderer.DrawText(g, "✕", f, c, dark && !(i == hover && hoverClose) ? Color.White : Ui.Sub, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 }
             }
             var n = NewRect();
@@ -209,7 +210,7 @@ namespace YDBrowser
                 hover = h; hoverClose = hc; hoverNew = hn;
                 Invalidate();
             }
-            string t = h >= 0 ? (hc ? "탭 닫기 (Ctrl+W)" : Tabs[h].Title) : hn ? "새 탭 (Ctrl+T)" : "";
+            string t = h >= 0 ? (hc ? "탭 닫기 (Ctrl+W)" : Tabs[h].Title + (Tabs[h].Private ? " (시크릿)" : "")) : hn ? "새 탭 (Ctrl+T)" : "";
             if (t != tipText) { tipText = t; tip.SetToolTip(this, t); }
             base.OnMouseMove(e);
         }
