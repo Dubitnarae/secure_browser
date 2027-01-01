@@ -18,8 +18,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.7.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.7.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.8.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.8.0.0")]
 
 namespace YDBrowser
 {
@@ -143,7 +143,7 @@ namespace YDBrowser
             var tests = new Dictionary<string, Action>
             {
                 { "주소창 입력 해석", Resolve }, { "버전·연결 표시", VersionsAndIcon }, { "암호화 저장", Store }, { "잠긴 파일", LockedFiles },
-                { "설정 검사", SettingsCheck }, { "잠금 PIN", Pin }, { "AI 붙여넣기 검사", Paste }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan }, { "북마크 가져오기", Bookmarks }, { "백업", Backup }, { "광고 차단", Ads },
+                { "설정 검사", SettingsCheck }, { "잠금 PIN", Pin }, { "AI 붙여넣기 검사", Paste }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan }, { "북마크 가져오기", Bookmarks }, { "백업", Backup }, { "광고 차단", Ads }, { "http 경고", Http },
                 { "웹 엔진", Engine }, { "화면·단축키", Window },
             };
             foreach (var t in tests)
@@ -181,7 +181,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.7", "버전 표기 " + App.Version);
+            Check(App.Version == "2.8", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -294,6 +294,15 @@ namespace YDBrowser
             Check(f("이것은 프로젝트k 자료") == "지정 단어" && f("보통 글") == "", "지정 단어 (대소문자 무시, 빈 단어 무시)");
             Check(Core.IsAiSite("https://chatgpt.com/c/1") && Core.IsAiSite("https://www.perplexity.ai/") && Core.IsAiSite("https://CLAUDE.ai./new")
                 && !Core.IsAiSite("https://notclaude.ai/") && !Core.IsAiSite("https://claude.ai.evil.com/") && !Core.IsAiSite("https://www.google.com/") && !Core.IsAiSite("about:blank") && !Core.IsAiSite(""), "AI 사이트 구분");
+        }
+
+        static void Http()
+        {
+            Check(new[] { "http://localhost/", "http://127.0.0.1:8080/", "http://10.1.2.3/", "http://172.16.0.1/", "http://172.31.9.9/", "http://192.168.0.1/", "http://169.254.1.1/", "http://100.100.1.1/", "http://nas/", "http://Dubit-NAS:5000/",
+                "http://printer.local/", "http://a.home.arpa/", "http://[::1]/", "http://[fd00::1]/", "http://[fe80::1]/", "http://[::ffff:192.168.0.1]/", "http://3232235521/" }.All(u => Core.PlainHttpHost(u) == ""), "내부망 주소는 묻지 않음");
+            Check(new[] { "http://example.com/", "HTTP://Example.com/", "http://172.15.0.1/", "http://172.32.0.1/", "http://192.169.0.1/", "http://11.0.0.1/", "http://100.128.0.1/", "http://8.8.8.8/", "http://local.example.com/", "http://notlocal.com/",
+                "http://[2001:db8::1]/", "http://[::ffff:8.8.8.8]/", "http://192.168.0.1.evil.com/", "http://nas@evil.com/" }.All(u => Core.PlainHttpHost(u) != ""), "밖의 http 주소는 물음");
+            Check(Core.PlainHttpHost("https://example.com/") == "" && Core.PlainHttpHost("about:blank") == "" && Core.PlainHttpHost("") == "" && Core.PlainHttpHost("http://Example.com./") == "example.com", "https 와 웹 주소가 아닌 것");
         }
 
         static byte[] Zip(params string[] names)

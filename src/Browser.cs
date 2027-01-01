@@ -31,7 +31,8 @@ namespace YDBrowser
         public bool Pinned;      // 고정 탭: 늘 탭 줄 맨 앞에 모여 있다
         public Tab Mate;         // 화면 분할로 나란히 보는 탭 (서로 가리킨다)
         public bool Muted;       // 소리 끔 (웹 엔진이 죽어 화면을 새로 만들어도 이어진다)
-        public readonly HashSet<string> AdFrames = new HashSet<string>();   // 이 페이지에서 막은 광고 틀(iframe)의 주소
+        public bool AskFiles;    // 파일을 고르려 할 때 먼저 물어보는 중 (AI 사이트)
+        public readonly HashSet<string> Held = new HashSet<string>();   // 이동을 취소한 주소 (광고 틀, 묻고 있는 http). 취소해도 요청은 나가므로 BlockRequests 가 막는다
         public double LastUsed;  // 마지막으로 보였거나 소리·다운로드가 있던 때 (MainForm.clock 초)
 
         public Tab(bool isPrivate = false)
@@ -146,6 +147,33 @@ namespace YDBrowser
             }, IntPtr.Zero);
         }
 
+        delegate void WinEventProc(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time);
+        [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc p, uint pid, uint thread, uint flags);
+        [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint what);
+        [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h, int index);
+        [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
+        static WinEventProc keepPip;   // 대리자가 GC 로 사라지지 않게
+        static IntPtr pipHook;
+
+        // 웹 엔진(pid)이 '화면 속 화면' 창을 띄우면 바로 숨기고 닫는다. 다른 프로세스의 창이라 캡처 방지를 걸 수 없다
+        // 권한·메뉴·목록 등 다른 창은 주인 창(owner)이 있고, 웹 화면은 자식 창이며 '항상 위'가 아니다. 웹 화면을 잘못 닫으면 웹 엔진이 꺼진다
+        public static void WatchPip(uint pid, Func<bool> block)
+        {
+            if (pipHook != IntPtr.Zero) UnhookWinEvent(pipHook);
+            keepPip = (hook, ev, h, obj, child, thread, time) =>
+            {
+                if (obj != 0 || child != 0 || GetAncestor(h, 2) != h || GetWindow(h, 4) != IntPtr.Zero || (GetWindowLongW(h, -20) & 8) == 0) return;   // GA_ROOT, GW_OWNER, WS_EX_TOPMOST
+                var s = new StringBuilder(32);
+                GetClassNameW(h, s, s.Capacity);
+                if (s.ToString() != "Chrome_WidgetWin_1" || !block()) return;
+                ShowWindowAsync(h, 0);
+                PostMessageW(h, 0x10, IntPtr.Zero, IntPtr.Zero);   // WM_CLOSE
+            };
+            pipHook = SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, keepPip, pid, 0, 0);   // EVENT_OBJECT_SHOW
+        }
+
         // 떠 있는 메시지 상자를 모두 '취소'로 닫는다 (예/아니요만 있는 상자는 닫기 메시지로 안 닫힌다)
         public static void CancelMessageBoxes()
         {
@@ -257,8 +285,10 @@ namespace YDBrowser
         bool dataLocked, settingsLocked;   // 시작할 때 못 읽은 파일은 이번 실행 동안 덮어쓰지 않는다
         readonly List<double> engineCrashes = new List<double>();
         bool restarting, updating, clearing;
-        bool locked, startPending, askingPaste;   // startPending: 잠긴 채 시작해서 아직 탭을 열지 않음
+        bool locked, startPending, askingPaste, askingHttp;   // startPending: 잠긴 채 시작해서 아직 탭을 열지 않음
         int pinFails;
+        uint pipPid;   // 화면 속 화면을 지켜보는 웹 엔진의 프로세스 번호
+        readonly HashSet<string> httpAllowed = new HashSet<string>();   // 암호화 안 된 사이트 중 이번 실행 동안 열기로 한 곳
         double pinWaitUntil, lastIdleCheck;
         readonly System.Windows.Forms.Timer lockTimer = new System.Windows.Forms.Timer { Interval = 250 };   // 잠긴 동안만: 새로 뜬 엔진 창을 닫는다
         public string UpdateStage;   // 창이 닫힌 뒤 바꿔 넣을 새 버전 폴더 (Program.Main 이 처리)
@@ -855,8 +885,26 @@ namespace YDBrowser
             c.DocumentTitleChanged += (s, a) => OnTitleChanged(t);
             c.HistoryChanged += (s, a) => { if (t == current) UpdateNavButtons(); };
             c.IsMuted = t.Muted;
-            c.NavigationStarting += (s, a) => { t.AdFrames.Clear(); OnLoadProgress(t, 15); };
-            BlockAds(t, c, e);
+            t.AskFiles = false;   // 웹 엔진이 죽어 새로 만든 화면이면 다시 가로채게
+            if (pipPid != c.BrowserProcessId) Native.WatchPip(pipPid = c.BrowserProcessId, BlockPip);   // 웹 엔진이 새로 시작되면 번호가 바뀐다
+            c.NavigationStarting += (s, a) =>
+            {
+                t.Held.Clear();
+                string host = B("http_warning") ? Core.PlainHttpHost(a.Uri) : "";
+                if (host != "" && !httpAllowed.Contains(host))
+                {
+                    a.Cancel = true;
+                    t.Held.Add(a.Uri.Split('#')[0]);
+                    bool posted = a.RequestHeaders.Contains("Content-Type");   // 적은 내용을 보내는 이동은 다시 열어도 내용이 빠진다
+                    string url = a.Uri;
+                    BeginInvoke((Action)(() => AskHttp(t, url, host, posted)));
+                    return;
+                }
+                OnLoadProgress(t, 15);
+            };
+            c.DOMContentLoaded += (s, a) => { if (B("file_warning") && Core.IsAiSite(t.Url)) c.ExecuteScriptAsync(DropScript); };
+            c.GetDevToolsProtocolEventReceiver("Page.fileChooserOpened").DevToolsProtocolEventReceived += (s, a) => BeginInvoke((Action)(() => AskFile(t, a.ParameterObjectAsJson)));
+            BlockRequests(t, c, e);
             c.ContentLoading += (s, a) => OnLoadProgress(t, 60);
             c.NavigationCompleted += (s, a) => OnLoadProgress(t, 100);
             c.FaviconChanged += async (s, a) =>
@@ -924,8 +972,9 @@ namespace YDBrowser
             {
                 // 캡처와, 캡처 방지가 안 걸리는 별도 창으로 뜨는 개발자 도구는 뺀다
                 var drop = new HashSet<string> { "inspectElement", "webCapture" };
-                foreach (var item in a.MenuItems.ToList()) if (drop.Contains(item.Name)) a.MenuItems.Remove(item);
-                if (B("paste_warning") && Core.IsAiSite(t.Url)) GuardPasteMenu(t, e, a.MenuItems);
+                if (B("block_pip")) drop.UnionWith(new[] { "pictureInPciture", "pictureInPicture" });   // 앞의 것은 엔진의 오타
+                for (int i = a.MenuItems.Count - 1; i >= 0; i--) if (drop.Contains(a.MenuItems[i].Name)) a.MenuItems.RemoveAt(i);   // Remove(item) 은 아무것도 빼지 않는다
+                if ((B("paste_warning") || B("file_warning")) && Core.IsAiSite(t.Url)) GuardPasteMenu(t, e, a.MenuItems);
             };
             c.Find.MatchCountChanged += (s, a) => { if (t == current) UpdateFindCount(); };
             c.Find.ActiveMatchIndexChanged += (s, a) => { if (t == current) UpdateFindCount(); };
@@ -1427,6 +1476,7 @@ namespace YDBrowser
         {
             string url = t.Url;
             if (url != "" && url != "about:blank") t.Pending = url;
+            GuardFiles(t);
             if (t == current)
             {
                 if (!omni.Box.Focused) ShowUrl(url);
@@ -2049,7 +2099,12 @@ namespace YDBrowser
         void SettingsChanged()
         {
             ApplyTheme();
-            foreach (var t in tabs) if (t.Core != null) ApplyProfile(t.Core.Profile);
+            foreach (var t in tabs)
+            {
+                if (t.Core == null) continue;
+                ApplyProfile(t.Core.Profile);
+                GuardFiles(t);
+            }
             bmBarItem.Checked = B("show_bookmark_bar");
             RefreshBookmarkBar();
             CheckCaptureTools();
@@ -2064,20 +2119,22 @@ namespace YDBrowser
             return t.Private ? saved.Concat(adAllowPrivate) : saved;
         }
 
-        void BlockAds(Tab t, CoreWebView2 c, CoreWebView2Environment e)
+        // 광고와, 아직 허락받지 않은 http 이동의 요청을 막는다
+        void BlockRequests(Tab t, CoreWebView2 c, CoreWebView2Environment e)
         {
+            c.AddWebResourceRequestedFilter("http://*", CoreWebView2WebResourceContext.Document, CoreWebView2WebResourceRequestSourceKinds.Document);
             // 광고 서버로 가는 요청만 여기로 온다 (모든 요청을 받으면 페이지가 느려진다). 주소의 다른 자리에 이름이 있어도 걸리므로 IsAd 로 다시 본다
             foreach (string d in Core.AdHosts) c.AddWebResourceRequestedFilter("*" + d + "/*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.Document);
             c.WebResourceRequested += (s, a) =>
             {
-                if (!B("adblock") || !Core.IsAd(t.Url, a.Request.Uri, AdAllow(t))) return;
-                if (a.ResourceContext == CoreWebView2WebResourceContext.Document && !t.AdFrames.Contains(a.Request.Uri)) return;   // 광고를 눌러 이동하는 것은 막지 않는다
+                if (a.ResourceContext == CoreWebView2WebResourceContext.Document ? !t.Held.Contains(a.Request.Uri)   // 광고를 눌러 이동하는 것은 막지 않는다
+                    : !B("adblock") || !Core.IsAd(t.Url, a.Request.Uri, AdAllow(t))) return;
                 a.Response = e.CreateWebResourceResponse(null, 403, "Blocked", "");
             };
             c.FrameNavigationStarting += (s, a) =>
             {
                 if (!B("adblock") || !Core.IsAd(t.Url, a.Uri, AdAllow(t))) return;
-                t.AdFrames.Add(a.Uri.Split('#')[0]);   // 이동을 취소해도 요청은 나가므로 위에서 막는다 (그 주소에는 # 뒤가 없다)
+                t.Held.Add(a.Uri.Split('#')[0]);   // 요청의 주소에는 # 뒤가 없다
                 a.Cancel = true;
             };
         }
@@ -2428,8 +2485,101 @@ namespace YDBrowser
             }
         }
 
+        // ---------- 화면 속 화면 / 암호화 안 된 사이트 ----------
+        bool BlockPip()
+        {
+            if (!B("block_pip")) return false;
+            ShowMessage("🚫 캡처 방지가 걸리지 않는 '화면 속 화면' 창을 닫았습니다. (설정에서 바꿀 수 있습니다)", 6000);
+            return true;
+        }
+
+        // 이동을 멈춰 두고 묻는다. 열기로 하면 프로그램을 끌 때까지 그 사이트는 다시 묻지 않는다
+        async void AskHttp(Tab t, string url, string host, bool posted)
+        {
+            while (askingHttp) await Task.Delay(200);   // 탭 여러 개가 함께 열릴 때 하나씩 묻는다
+            if (IsDisposed || !tabs.Contains(t) || t.Core == null) return;
+            if (locked) { WhenUnlocked(() => AskHttp(t, url, host, posted)); return; }
+            if (!httpAllowed.Contains(host))
+            {
+                askingHttp = true;
+                bool ok;
+                try
+                {
+                    ok = MessageBox.Show(this, "암호화되지 않은 사이트입니다. (http)\n\n" + host + "\n\n주고받는 내용을 중간에서 보거나 바꿀 수 있습니다. 비밀번호나 개인정보는 입력하지 마세요.\n그래도 열까요? (열면 프로그램을 끌 때까지 이 사이트는 다시 묻지 않습니다)",
+                        "연결 경고", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK;
+                }
+                finally { askingHttp = false; }
+                if (locked) { WhenUnlocked(() => AskHttp(t, url, host, posted)); return; }   // 답한 것이 아니라 자동으로 잠기며 닫혔다
+                if (!ok)
+                {
+                    if (!tabs.Contains(t) || (t.Url != "" && t.Url != "about:blank")) return;
+                    t.Pending = null;   // 빈 탭에 주소를 남겨 두면 다음에 탭을 복원할 때 또 묻는다
+                    if (t.Opener != null) CloseTab(tabs.IndexOf(t));   // 링크가 연 새 탭
+                    return;
+                }
+                httpAllowed.Add(host);
+            }
+            if (!tabs.Contains(t)) return;
+            if (posted) ShowMessage("이 사이트를 허용했습니다. 페이지의 보내기 단추를 한 번 더 누르세요.", 7000);
+            else Navigate(t, url);
+        }
+
+        // ---------- AI 사이트 파일 첨부 경고 ----------
+        // 파일 고르기 창은 엔진이 열기 전에 알려 준다. 끌어다 놓기는 엔진이 알려 주지 않아 페이지 안에서 묻는다 (지정 단어 같은 것은 페이지에 넘기지 않는다)
+        const string DropScript = "if(!window.__ydDrop){window.__ydDrop=1;addEventListener('drop',e=>{const n=e.dataTransfer?e.dataTransfer.files.length:0;" +
+            "if(n&&!confirm('파일 '+n+'개가 이 AI 사이트로 전송됩니다.\\n회사 자료나 개인정보가 없는지 확인하세요. 첨부할까요?')){e.preventDefault();e.stopImmediatePropagation();}},true);}";
+
+        // AI 사이트에 있는 동안만 파일 고르기를 가로챈다
+        async void GuardFiles(Tab t)
+        {
+            bool on = B("file_warning") && Core.IsAiSite(t.Url);
+            if (on == t.AskFiles) return;
+            t.AskFiles = on;
+            await InterceptFiles(t, on);
+        }
+
+        static async Task InterceptFiles(Tab t, bool on)
+        {
+            try
+            {
+                if (on) await t.Core.CallDevToolsProtocolMethodAsync("Page.enable", "{}");
+                await t.Core.CallDevToolsProtocolMethodAsync("Page.setInterceptFileChooserDialog", "{\"enabled\":" + (on ? "true" : "false") + "}");
+            }
+            catch (Exception ex) { Core.LogError(ex); }
+        }
+
+        async void AskFile(Tab t, string json)
+        {
+            FollowFocus();   // 화면 분할에서 옆 화면의 단추를 막 눌렀을 때
+            if (locked || t != current) return;
+            string host = Core.HostOf(t.Url);
+            bool ok = MessageBox.Show(this, "AI 사이트(" + host + ")에 파일을 첨부하려고 합니다.\n\n파일 내용은 이 프로그램이 검사하지 못합니다. 회사 자료나 개인정보가 없는지 확인하세요.\n파일을 고를까요?",
+                "파일 첨부 경고", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK;
+            AddLog("⚠️ AI 사이트 파일 첨부 경고 (" + LogSite(t, host) + ") - " + (ok ? "계속" : "취소"));
+            if (!ok || !tabs.Contains(t)) return;
+            await InterceptFiles(t, false);
+            try
+            {
+                object node;
+                if (((Dictionary<string, object>)Core.Js.DeserializeObject(json)).TryGetValue("backendNodeId", out node))
+                {
+                    // 첨부 단추를 다시 눌러 엔진의 파일 고르기 창을 연다 (고를 수 있는 파일 종류 등이 그대로 적용된다)
+                    var found = (Dictionary<string, object>)Core.Js.DeserializeObject(await t.Core.CallDevToolsProtocolMethodAsync("DOM.resolveNode", "{\"backendNodeId\":" + node + "}"));
+                    string id = (string)((Dictionary<string, object>)found["object"])["objectId"];
+                    await t.Core.CallDevToolsProtocolMethodAsync("Runtime.callFunctionOn", Core.Js.Serialize(new Dictionary<string, object> { { "objectId", id }, { "functionDeclaration", "function(){this.click()}" }, { "userGesture", true } }));
+                }
+                else
+                {
+                    ShowMessage("파일 첨부 단추를 10초 안에 한 번 더 누르세요.", 10000);   // 단추 없이 여는 방식(showOpenFilePicker)은 다시 열어 줄 수 없다
+                    await Task.Delay(10000);
+                }
+            }
+            catch (Exception ex) { Core.LogError(ex); }   // 그새 페이지가 바뀜
+            if (tabs.Contains(t) && t.AskFiles) await InterceptFiles(t, true);
+        }
+
         // ---------- AI 사이트 붙여넣기 경고 ----------
-        // 검사는 웹 페이지가 아니라 여기서 한다 (지정 단어를 페이지가 알 수 없게). 첨부 파일·끌어 놓기·직접 친 글은 검사하지 못한다
+        // 검사는 웹 페이지가 아니라 여기서 한다 (지정 단어를 페이지가 알 수 없게). 끌어 놓은 글·직접 친 글은 검사하지 못한다
         static string PasteCommand(Keys k)
         {
             return k == (Keys.Control | Keys.V) || k == (Keys.Shift | Keys.Insert) ? "paste" : k == (Keys.Control | Keys.Shift | Keys.V) ? "pasteAndMatchStyle" : null;
@@ -2438,9 +2588,10 @@ namespace YDBrowser
         // 붙여 넣기 전에 물어봐야 하면 묻는 동작 (허락하면 붙여 넣는 것까지), 그냥 붙여 넣어도 되면 null
         Action HoldPaste(Tab t, string command)
         {
-            if (t == null || t.Core == null || !B("paste_warning") || !Core.IsAiSite(t.Url)) return null;
-            List<string> risks;
-            try
+            if (t == null || t.Core == null || !Core.IsAiSite(t.Url)) return null;
+            var risks = new List<string>();
+            if (B("file_warning") && Native.IsClipboardFormatAvailable(15)) risks.Add("파일 (내용은 검사하지 못합니다)");   // CF_HDROP: 탐색기에서 복사한 파일
+            if (B("paste_warning")) try
             {
                 string text = Clipboard.GetText();
                 // 다른 프로그램이 잠깐 잡고 있으면 예외 없이 빈 글이 온다 → 글이 있다고 되어 있는데 비었으면 다시 읽고, 그래도면 못 읽은 것 (13 = CF_UNICODETEXT)
@@ -2450,12 +2601,12 @@ namespace YDBrowser
                     text = Clipboard.GetText();
                 }
                 if (text == "" && Native.IsClipboardFormatAvailable(13)) throw new ExternalException();
-                risks = Core.FindSensitive(text, ((object[])Settings["paste_words"]).OfType<string>());
+                risks.AddRange(Core.FindSensitive(text, ((object[])Settings["paste_words"]).OfType<string>()));
                 // 서식만 있는 글은 한글이 깨져 읽혀 내용을 검사하지 못한다 → 글자가 있으면 묻는다 (그림만 있으면 그냥 통과)
                 if (text == "" && Native.IsClipboardFormatAvailable((uint)DataFormats.GetFormat(DataFormats.Html).Id)
                     && Core.HtmlHasText(Clipboard.GetText(TextDataFormat.Html))) risks.Add("확인하지 못한 내용(서식으로만 된 글)");
             }
-            catch (ExternalException) { risks = new List<string> { "확인하지 못한 내용(다른 프로그램이 클립보드를 쓰는 중)" }; }
+            catch (ExternalException) { risks.Add("확인하지 못한 내용(다른 프로그램이 클립보드를 쓰는 중)"); }
             if (risks.Count == 0) return null;
             return () => AskPaste(t, command, string.Join(", ", risks));
         }
@@ -2467,7 +2618,7 @@ namespace YDBrowser
             try
             {
                 string host = new Uri(t.Url).Host;
-                bool ok = MessageBox.Show(this, "붙여 넣으려는 글에 다음 내용이 있는 것 같습니다.\n\n" + risks + "\n\n붙여 넣으면 AI 사이트(" + host + ")로 전송될 수 있습니다. 그래도 붙여 넣을까요?",
+                bool ok = MessageBox.Show(this, "붙여 넣으려는 것에 다음 내용이 있는 것 같습니다.\n\n" + risks + "\n\n붙여 넣으면 AI 사이트(" + host + ")로 전송될 수 있습니다. 그래도 붙여 넣을까요?",
                     "붙여넣기 경고", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK;
                 AddLog("⚠️ AI 사이트 붙여넣기 경고: " + risks + " (" + LogSite(t, host) + ") - " + (ok ? "붙여 넣음" : "취소"));
                 if (ok && t == current) Paste(t, command);
@@ -2790,7 +2941,7 @@ namespace YDBrowser
         readonly TextBox home, words;
         readonly ComboBox engine, startMode, capture, tracking, lockTime, sleep, theme;
         readonly CheckedListBox allow;
-        readonly CheckBox saveHistory, allowDownloads, blur, checkUpdates, pasteWarning, adblock;
+        readonly CheckBox saveHistory, allowDownloads, blur, checkUpdates, pasteWarning, adblock, blockPip, httpWarning, fileWarning;
 
         static ComboBox Combo(Dictionary<string, string> items, string value)
         {
@@ -2862,8 +3013,12 @@ namespace YDBrowser
             row("추적 방지", tracking);
             adblock = new CheckBox { Text = "광고 서버에 접속하지 않기 (사이트별 예외는 ⋮ 메뉴)", AutoSize = true, Checked = (bool)s["adblock"] };
             row("광고 차단", adblock);
+            httpWarning = new CheckBox { Text = "암호화 안 된 사이트(http)는 열기 전에 묻기", AutoSize = true, Checked = (bool)s["http_warning"] };
+            row("연결 경고", httpWarning);
             pasteWarning = new CheckBox { Text = "주민등록번호·카드번호·지정 단어가 있으면 묻기", AutoSize = true, Checked = (bool)s["paste_warning"] };
             row("AI 사이트에 붙여넣기", pasteWarning);
+            fileWarning = new CheckBox { Text = "파일을 첨부하기 전에 묻기", AutoSize = true, Checked = (bool)s["file_warning"] };
+            row("AI 사이트에 파일 첨부", fileWarning);
             words = new TextBox { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, Width = Ui.S(280), Height = Ui.S(60),
                 Lines = ((object[])s["paste_words"]).OfType<string>().ToArray() };
             row("지정 단어 (한 줄에 하나)", words);
@@ -2874,6 +3029,8 @@ namespace YDBrowser
             row("감지 예외 (알리지 않음)", allow);
             blur = new CheckBox { Text = "다른 창으로 전환하면 화면 가리기", AutoSize = true, Checked = (bool)s["blur_on_inactive"] };
             row("화면 보호", blur);
+            blockPip = new CheckBox { Text = "'화면 속 화면' 막기 (캡처 방지가 안 걸리는 창)", AutoSize = true, Checked = (bool)s["block_pip"] };
+            row("", blockPip);
 
             columns.Controls.Add(new Label { Text = App.Name + " v" + App.Version + "\n개발자: " + App.Author, AutoSize = true, ForeColor = Ui.Hex("#636e72"), Margin = new Padding(Ui.S(4), Ui.S(10), Ui.S(4), Ui.S(4)) });
             var ok = new Button { Text = "저장", DialogResult = DialogResult.OK, AutoSize = true };
@@ -2900,7 +3057,8 @@ namespace YDBrowser
                 { "capture_tool_action", Key(Core.CaptureActions, capture) }, { "blur_on_inactive", blur.Checked },
                 { "check_updates", checkUpdates.Checked }, { "capture_tool_allow", allow.CheckedItems.Cast<object>().ToArray() },
                 { "lock_minutes", Key(Core.LockTimes, lockTime) }, { "tracking_prevention", Key(Core.TrackingLevels, tracking) },
-                { "tab_sleep_minutes", Key(Core.SleepTimes, sleep) }, { "theme", Key(Core.Themes, theme) }, { "adblock", adblock.Checked },
+                { "tab_sleep_minutes", Key(Core.SleepTimes, sleep) }, { "theme", Key(Core.Themes, theme) }, { "adblock", adblock.Checked }, { "block_pip", blockPip.Checked },
+                { "http_warning", httpWarning.Checked }, { "file_warning", fileWarning.Checked },
                 { "paste_warning", pasteWarning.Checked }, { "paste_words", words.Lines.Select(x => x.Trim()).Where(x => x != "").Distinct().ToArray<object>() },
             };
         }

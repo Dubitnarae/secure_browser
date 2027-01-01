@@ -75,7 +75,8 @@ namespace YDBrowser
                 { "last_update_check", "" }, { "capture_tool_allow", new object[0] },   // 감지해도 알리지 않을 프로그램 이름들
                 { "tracking_prevention", "balanced" }, { "lock_pin", "" }, { "lock_minutes", "5" },   // lock_pin: HashPin 결과, 빈 글자면 잠금 안 씀
                 { "paste_warning", true }, { "paste_words", new object[0] }, { "tab_sleep_minutes", "60" },
-                { "theme", "auto" }, { "adblock", true }, { "adblock_allow", new object[0] },   // adblock_allow: 광고를 막지 않을 사이트들
+                { "theme", "auto" }, { "adblock", true }, { "adblock_allow", new object[0] },
+                { "block_pip", true }, { "http_warning", true }, { "file_warning", true },   // adblock_allow: 광고를 막지 않을 사이트들
             };
         }
 
@@ -179,6 +180,28 @@ namespace YDBrowser
         {
             Uri u;
             return HasScheme(url ?? "") && Uri.TryCreate(url, UriKind.Absolute, out u) ? u.Host.TrimEnd('.').ToLowerInvariant() : "";
+        }
+
+        // ---------------------------------------------------------------- 암호화 안 된 사이트
+        static readonly string[] InternalNames = { "localhost", "local", "lan", "internal", "home.arpa" };
+
+        // 집·회사 안의 주소인지 (공유기, NAS, 장비 화면 등은 보통 https 가 없다)
+        public static bool IsInternalHost(string host)
+        {
+            host = host.Trim('[', ']').TrimEnd('.').ToLowerInvariant();
+            IPAddress ip;
+            if (!IPAddress.TryParse(host, out ip)) return !host.Contains(".") || InternalNames.Any(d => IsUnder(host, d));   // 점이 없는 이름(http://nas/)은 내부망에서만 쓴다
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            byte[] b = ip.GetAddressBytes();
+            if (b.Length == 16) return IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal || (b[0] & 0xFE) == 0xFC;
+            return b[0] == 10 || b[0] == 127 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] >= 64 && b[1] < 128);   // 100.64: VPN(Tailscale 등)
+        }
+
+        // 열기 전에 물어볼 주소면 그 호스트, 아니면 빈 글자
+        public static string PlainHttpHost(string url)
+        {
+            string host = HostOf(url);
+            return url.StartsWith("http:", StringComparison.OrdinalIgnoreCase) && !IsInternalHost(host) ? host : "";
         }
 
         // ---------------------------------------------------------------- 광고 차단
