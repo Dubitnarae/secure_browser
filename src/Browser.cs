@@ -1838,7 +1838,7 @@ namespace YDBrowser
 
         // ---------- 백업 ----------
         // 저장 파일은 이 Windows 계정에서만 열리므로(DPAPI), PC 를 바꿀 때는 비밀번호로 잠근 파일로 옮긴다
-        const string BackupFilter = "YD Browser 백업|*.ydbackup";
+        const string BackupFilter = "안길 백업|*.ydbackup";
 
         void MakeBackup()
         {
@@ -1850,7 +1850,7 @@ namespace YDBrowser
             string password = AskPassword("백업 만들기", true);
             if (password == null) return;
             string path;
-            using (var d = new SaveFileDialog { Title = "백업 파일을 저장할 곳", Filter = BackupFilter, FileName = "YD_Browser_백업_" + DateTime.Now.ToString("yyyy-MM-dd") + ".ydbackup" })
+            using (var d = new SaveFileDialog { Title = "백업 파일을 저장할 곳", Filter = BackupFilter, FileName = "안길_백업_" + DateTime.Now.ToString("yyyy-MM-dd") + ".ydbackup" })
             {
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 if (locked)   // 이 창은 잠글 때 닫지 못한다
@@ -1863,7 +1863,7 @@ namespace YDBrowser
             string error = SaveBackup(path, password);
             if (error == null) AddLog("백업 파일 만듦");
             MessageBox.Show(this, error != null ? "백업 파일을 저장하지 못했습니다.\n\n" + error
-                : "백업했습니다. (북마크 " + bookmarks.Count + "개와 설정)\n\n" + path + "\n\n새 PC의 YD Browser에서 ⋮ 메뉴 → '백업 불러오기…'로 여세요. 비밀번호를 잊으면 열 수 없습니다.",
+                : "백업했습니다. (북마크 " + bookmarks.Count + "개와 설정)\n\n" + path + "\n\n새 PC의 안길에서 ⋮ 메뉴 → '백업 불러오기…'로 여세요. 비밀번호를 잊으면 열 수 없습니다.",
                 "백업 만들기", MessageBoxButtons.OK, error != null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
         }
 
@@ -1905,7 +1905,7 @@ namespace YDBrowser
             }
             if (!Core.IsBackup(file))
             {
-                MessageBox.Show(this, "YD Browser의 백업 파일이 아니거나 깨진 파일입니다.", "백업 불러오기", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "안길의 백업 파일이 아니거나 깨진 파일입니다.", "백업 불러오기", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             Dictionary<string, object> data;

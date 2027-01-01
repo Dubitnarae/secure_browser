@@ -1,4 +1,4 @@
-// YD Browser - 화면 캡처를 막고 보안 로그를 남기는 Windows 용 브라우저 (C# + Microsoft Edge WebView2)
+// 안길 (v2.8까지 YD Browser) - 화면 캡처를 막고 보안 로그를 남기는 Windows 용 브라우저 (C# + Microsoft Edge WebView2)
 // 실행: YD_Browser.exe, 자체 시험: YD_Browser.exe --selftest (빌드 때 실행)
 
 using System;
@@ -14,18 +14,19 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 
-[assembly: System.Reflection.AssemblyTitle("YD Browser")]
-[assembly: System.Reflection.AssemblyProduct("YD Browser")]
+[assembly: System.Reflection.AssemblyTitle("안길")]
+[assembly: System.Reflection.AssemblyProduct("안길")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.8.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.8.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.9.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.9.0.0")]
 
 namespace YDBrowser
 {
     static class App
     {
-        public const string Name = "YD Browser";
+        // 보이는 이름만 안길. exe·zip·저장소 이름을 바꾸면 v2.8 이하 사용자의 자동 업데이트가 끊긴다
+        public const string Name = "안길";
         public const string Author = "KIM YEONGDO";
         public const string Repo = "Dubitnarae/secure_browser";
 
@@ -66,7 +67,7 @@ namespace YDBrowser
             catch (UnauthorizedAccessException) { }   // 관리자 권한으로 이미 켜져 있음
             if (mutex == null || !WaitMyTurn(mutex))
             {
-                if (!ShowRunning()) MessageBox.Show(App.Name + "가 이미 실행 중입니다.", App.Name);
+                if (!ShowRunning()) MessageBox.Show(App.Name + "이 이미 실행 중입니다.", App.Name);
                 return 0;
             }
             Updater.Cleanup();
@@ -182,7 +183,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.8", "버전 표기 " + App.Version);
+            Check(App.Version == "2.9", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
