@@ -17,8 +17,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.2.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.3.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.3.0.0")]
 
 namespace YDBrowser
 {
@@ -177,7 +177,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.2", "버전 표기 " + App.Version);
+            Check(App.Version == "2.3", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -236,16 +236,17 @@ namespace YDBrowser
         {
             string d = TempDir(), p = Path.Combine(d, "s.json");
             var s = Core.DefaultSettings();
-            s["search_engine"] = "zzz"; s["allow_downloads"] = true; s["save_history"] = "yes";
+            s["search_engine"] = "zzz"; s["downloads"] = false; s["save_history"] = "yes";
             Core.SaveSettings(p, s);
             var l = Core.LoadSettings(p);
-            Check((string)l["search_engine"] == "google" && (bool)l["allow_downloads"] && (bool)l["save_history"], "잘못된 값은 기본값");
+            Check((string)l["search_engine"] == "google" && !(bool)l["downloads"] && (bool)l["save_history"], "잘못된 값은 기본값");
             var none = Core.LoadSettings(Path.Combine(d, "none.json"));
             Check(Core.Js.Serialize(none) == Core.Js.Serialize(Core.DefaultSettings()), "파일 없으면 기본값");
             // 파이썬판이 쓴 settings.json (들여쓰기·한글)
-            File.WriteAllText(p, "{\n    \"home_url\": \"https://www.naver.com\",\n    \"start_mode\": \"last\",\n    \"blur_on_inactive\": true\n}", Encoding.UTF8);
+            File.WriteAllText(p, "{\n    \"home_url\": \"https://www.naver.com\",\n    \"start_mode\": \"last\",\n    \"allow_downloads\": false,\n    \"blur_on_inactive\": true\n}", Encoding.UTF8);
             l = Core.LoadSettings(p);
             Check((string)l["home_url"] == "https://www.naver.com" && (string)l["start_mode"] == "last" && (bool)l["blur_on_inactive"], "파이썬판 설정 읽기");
+            Check((bool)l["downloads"], "예전 다운로드 차단 기본값은 이어받지 않음");
             Directory.Delete(d, true);
         }
 
@@ -288,7 +289,7 @@ namespace YDBrowser
                 var h = f.Handle;
                 Check(f.HasShortcut(Keys.Control | Keys.T) && f.HasShortcut(Keys.Control | Keys.Shift | Keys.T) && f.HasShortcut(Keys.F5)
                     && f.HasShortcut(Keys.Control | Keys.D9) && f.HasShortcut(Keys.Alt | Keys.Left), "단축키 연결");
-                Check(!f.HasShortcut(Keys.Control | Keys.S) && !f.HasShortcut(Keys.Control | Keys.P) && !f.HasShortcut(Keys.Control | Keys.U), "저장·인쇄·소스 보기 없음");
+                Check(f.HasShortcut(Keys.Control | Keys.S) && f.HasShortcut(Keys.Control | Keys.P) && f.HasShortcut(Keys.Control | Keys.U), "저장·인쇄·소스 보기");
                 uint a;
                 Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a != 0, "캡처 방지 적용");
                 Native.ProtectOn = false;

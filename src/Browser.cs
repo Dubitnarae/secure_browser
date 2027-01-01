@@ -1,4 +1,4 @@
-// 브라우저 창: 탭, 이동, 북마크·기록, 찾기, 보안(캡처 방지·감지·다운로드 차단·권한 거부), 설정, 업데이트 확인
+// 브라우저 창: 탭, 이동, 북마크·기록, 찾기, 보안(캡처 방지·감지), 설정, 업데이트 확인
 
 using System;
 using System.Collections.Generic;
@@ -649,10 +649,9 @@ namespace YDBrowser
             var st = c.Settings;
             st.AreDevToolsEnabled = false;                // 개발자 도구(F12) 막기
             st.AreBrowserAcceleratorKeysEnabled = false;  // 엔진 자체 단축키(저장·인쇄·소스 보기 등) 끄기 — 필요한 단축키는 이 창이 처리
-            st.IsPasswordAutosaveEnabled = false;
-            st.IsGeneralAutofillEnabled = false;
+            st.IsPasswordAutosaveEnabled = true;          // 저장할지는 로그인할 때마다 엔진이 묻는다
+            st.IsGeneralAutofillEnabled = true;
             st.IsStatusBarEnabled = true;
-            await c.AddScriptToExecuteOnDocumentCreatedAsync("window.print = function () {};");   // 인쇄 막기
             c.SourceChanged += (s, a) => OnUrlChanged(t);
             c.DocumentTitleChanged += (s, a) => OnTitleChanged(t);
             c.HistoryChanged += (s, a) => { if (t == current) UpdateNavButtons(); };
@@ -682,7 +681,19 @@ namespace YDBrowser
                 CloseTab(tabs.IndexOf(t));
             }));
             c.DownloadStarting += OnDownloadStarting;
-            // 예전에 거부한 기록이 프로필에 남아 있으면 요청 이벤트가 다시 오지 않으므로 미리 허용해 둔다
+            c.SaveAsUIShowing += (s, a) =>   // 페이지 저장(Ctrl+S, 우클릭)은 다운로드 이벤트를 거치지 않는다
+            {
+                if (B("downloads")) return;
+                a.Cancel = true;
+                ShowMessage("🚫 설정에서 다운로드를 꺼 두어 저장할 수 없습니다.", 5000);
+            };
+            // v2.2 까지는 권한을 모두 거부했고 그 기록이 프로필에 남아 다시 묻지 않는다 → 한 번만 지운다
+            if (!B("permissions_reset"))
+            {
+                await ResetPermissions(c.Profile, true);
+                if (!B("permissions_reset")) { Settings["permissions_reset"] = true; SaveAppSettings(); }   // 탭 여러 개가 함께 열려도 한 번만 저장
+            }
+            // 원격 데스크톱의 클립보드는 묻지 않고 허용
             await c.Profile.SetPermissionStateAsync(CoreWebView2PermissionKind.ClipboardRead, Core.RemoteDesktopOrigin, CoreWebView2PermissionState.Allow);
             c.PermissionRequested += (s, a) =>
             {
@@ -691,17 +702,21 @@ namespace YDBrowser
                     a.State = CoreWebView2PermissionState.Allow;   // 원격 컴퓨터와 복사·붙여넣기
                     return;
                 }
-                // 카메라·마이크·위치 등 권한 요청은 모두 거부
-                a.State = CoreWebView2PermissionState.Deny;
+                // 카메라·마이크·위치 등은 엔진이 사이트마다 사용자에게 묻고, 고른 답을 기억한다
                 string host;
                 try { host = new Uri(a.Uri).Host; } catch (UriFormatException) { host = a.Uri; }
-                AddLog("⚠️ 권한 요청 거부: " + a.PermissionKind + " (" + host + ")");
+                AddLog("권한 요청: " + a.PermissionKind + " (" + host + ")");
+            };
+            c.ScreenCaptureStarting += (s, a) =>
+            {
+                a.Cancel = true;   // 웹 페이지의 화면 공유·녹화
+                AddLog("⚠️ 화면 공유 차단");
+                ShowMessage("🚫 웹 페이지의 화면 공유를 차단했습니다.", 5000);
             };
             c.ContextMenuRequested += (s, a) =>
             {
-                // 저장·인쇄·캡처·공유·검사 메뉴는 보안 브라우저라서 뺀다
-                var drop = new HashSet<string> { "saveAs", "print", "createQrCode", "inspectElement", "webCapture", "share",
-                    "saveImageAs", "saveLinkAs", "saveMediaAs", "viewPageSource" };
+                // 캡처와, 캡처 방지가 안 걸리는 별도 창으로 뜨는 개발자 도구는 뺀다
+                var drop = new HashSet<string> { "inspectElement", "webCapture" };
                 foreach (var item in a.MenuItems.ToList()) if (drop.Contains(item.Name)) a.MenuItems.Remove(item);
             };
             c.Find.MatchCountChanged += (s, a) => { if (t == current) UpdateFindCount(); };
@@ -983,11 +998,26 @@ namespace YDBrowser
             catch (Exception) { current.Core.Reload(); }
         }
 
-        // Ctrl+Shift+Delete: 방문 기록, 캐시, 쿠키를 모두 삭제
+        // 프로필에 기억된 사이트 권한을 지워 다시 묻게 한다
+        static async Task ResetPermissions(CoreWebView2Profile p, bool deniedOnly)
+        {
+            foreach (var x in await p.GetNonDefaultPermissionSettingsAsync())
+                if (!deniedOnly || x.PermissionState == CoreWebView2PermissionState.Deny)
+                    await p.SetPermissionStateAsync(x.PermissionKind, x.PermissionOrigin, CoreWebView2PermissionState.Default);
+        }
+
+        // Ctrl+Shift+Delete: 방문 기록, 캐시, 쿠키를 삭제. 저장한 비밀번호 등은 따로 물어본다
         async void ClearBrowsingData()
         {
             if (MessageBox.Show(this, "방문 기록, 캐시, 쿠키(로그인 정보)를 모두 삭제할까요?\n북마크와 설정은 유지됩니다.", "인터넷 사용 기록 삭제",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            bool all = MessageBox.Show(this, "저장한 비밀번호, 자동 완성, 사이트 권한(카메라·마이크 등)도 삭제할까요?\n'아니요'를 누르면 그대로 남습니다.", "인터넷 사용 기록 삭제",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            await ClearData(all);
+        }
+
+        async Task ClearData(bool all)
+        {
             history.Clear();
             closedTabs.Clear();
             var failed = new List<string>();
@@ -996,11 +1026,17 @@ namespace YDBrowser
             {
                 var t = tabs.FirstOrDefault(x => x.Core != null);
                 if (t == null) throw new InvalidOperationException("웹 화면이 준비되지 않음");
-                await t.Core.Profile.ClearBrowsingDataAsync();
+                if (all)
+                {
+                    await t.Core.Profile.ClearBrowsingDataAsync();
+                    await ResetPermissions(t.Core.Profile, false);
+                }
+                else await t.Core.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.AllSite | CoreWebView2BrowsingDataKinds.DiskCache
+                    | CoreWebView2BrowsingDataKinds.BrowsingHistory | CoreWebView2BrowsingDataKinds.DownloadHistory);
             }
             catch (Exception ex)
             {
-                failed.Add("캐시·쿠키");
+                failed.Add(all ? "캐시·쿠키·비밀번호·권한" : "캐시·쿠키");
                 AddLog("⚠️ 캐시·쿠키 삭제 실패: " + ex.Message);
             }
             if (failed.Count > 0)
@@ -1009,7 +1045,7 @@ namespace YDBrowser
                 FlashAlert("지우지 못한 것이 있습니다: " + string.Join(", ", failed) + ". 프로그램을 다시 시작한 뒤 한 번 더 삭제하세요.", 10000);
                 return;
             }
-            AddLog("인터넷 사용 기록 삭제 (방문 기록, 캐시, 쿠키)");
+            AddLog("인터넷 사용 기록 삭제 (방문 기록, 캐시, 쿠키" + (all ? ", 비밀번호, 자동 완성, 권한" : "") + ")");
             ShowMessage("인터넷 사용 기록을 삭제했습니다.", 3000);
         }
 
@@ -1097,9 +1133,9 @@ namespace YDBrowser
         void OnDownloadStarting(object sender, CoreWebView2DownloadStartingEventArgs e)
         {
             string name = Path.GetFileName(e.ResultFilePath);
-            if (B("allow_downloads"))
+            if (B("downloads"))
             {
-                AddLog("다운로드 허용: " + name);
+                AddLog("다운로드: " + name);
                 return;
             }
             e.Cancel = true;
@@ -1118,6 +1154,20 @@ namespace YDBrowser
             if (current == null || current.Core == null) return;
             if (current.Loading) current.Core.Stop();
             else current.Core.Reload();
+        }
+
+        void PrintPage() { if (current != null && current.Core != null) current.Core.ShowPrintUI(CoreWebView2PrintDialogKind.Browser); }
+
+        async void SavePage()
+        {
+            if (current == null || current.Core == null) return;
+            await current.Core.ShowSaveAsUIAsync();
+        }
+
+        void ViewSource()
+        {
+            if (current != null && (current.Url.StartsWith("http://") || current.Url.StartsWith("https://")))
+                NewTab("view-source:" + current.Url, true, true, tabs.IndexOf(current) + 1);
         }
 
         void FocusUrlBar()
@@ -1542,7 +1592,6 @@ namespace YDBrowser
         }
 
         // ---------- 단축키 (Chromium 단축키 표 참고) ----------
-        // 저장(Ctrl+S)·인쇄(Ctrl+P)·소스 보기(Ctrl+U)는 보안 브라우저라서 일부러 넣지 않았다.
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             Action a = Shortcut(keyData);
@@ -1576,6 +1625,9 @@ namespace YDBrowser
             if ((sh && code == Keys.F3) || (cs && code == Keys.G)) return () => FindAgain(true);
             if (c && code == Keys.D) return ToggleBookmark;
             if (c && code == Keys.H) return ShowHistory;
+            if (c && code == Keys.P) return PrintPage;
+            if (c && code == Keys.S) return SavePage;
+            if (c && code == Keys.U) return ViewSource;
             if (cs && code == Keys.B) return ToggleBookmarkBar;
             if (cs && code == Keys.Delete) return ClearBrowsingData;
             if (none && code == Keys.F11) return ToggleFullscreen;
@@ -1649,7 +1701,7 @@ namespace YDBrowser
             row("시작할 때", startMode);
             saveHistory = new CheckBox { Text = "방문 기록·마지막 탭 저장 (끄면 새 기록만 중단)", AutoSize = true, Checked = (bool)s["save_history"] };
             row("기록", saveHistory);
-            allowDownloads = new CheckBox { Text = "다운로드 허용 (끄면 차단)", AutoSize = true, Checked = (bool)s["allow_downloads"] };
+            allowDownloads = new CheckBox { Text = "다운로드 허용 (끄면 차단)", AutoSize = true, Checked = (bool)s["downloads"] };
             row("다운로드", allowDownloads);
             capture = Combo(Core.CaptureActions, (string)s["capture_tool_action"]);
             row("녹화·원격 프로그램 감지 시", capture);
@@ -1687,7 +1739,7 @@ namespace YDBrowser
                 { "home_url", Core.HasScheme(h) ? h : Core.ResolveInput(h) },
                 { "search_engine", Key(Core.SearchEngines.ToDictionary(kv => kv.Key, kv => kv.Value[0]), engine) },
                 { "start_mode", Key(Core.StartModes, startMode) },
-                { "save_history", saveHistory.Checked }, { "allow_downloads", allowDownloads.Checked },
+                { "save_history", saveHistory.Checked }, { "downloads", allowDownloads.Checked },
                 { "capture_tool_action", Key(Core.CaptureActions, capture) }, { "blur_on_inactive", blur.Checked },
                 { "check_updates", checkUpdates.Checked },
             };

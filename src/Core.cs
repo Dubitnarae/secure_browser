@@ -48,7 +48,8 @@ namespace YDBrowser
             return new Dictionary<string, object>
             {
                 { "home_url", "https://www.google.com" }, { "search_engine", "google" }, { "start_mode", "home" },
-                { "allow_downloads", false }, { "save_history", true }, { "capture_tool_action", "warn" },
+                // downloads: v2.2 까지의 allow_downloads(기본 false 가 저장돼 있음)를 이어받지 않으려고 이름을 바꿨다
+                { "downloads", true }, { "permissions_reset", false }, { "save_history", true }, { "capture_tool_action", "warn" },
                 { "blur_on_inactive", false }, { "show_bookmark_bar", true }, { "check_updates", true },
                 { "last_update_check", "" },
             };
