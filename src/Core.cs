@@ -75,7 +75,7 @@ namespace YDBrowser
                 { "last_update_check", "" }, { "capture_tool_allow", new object[0] },   // 감지해도 알리지 않을 프로그램 이름들
                 { "tracking_prevention", "balanced" }, { "lock_pin", "" }, { "lock_minutes", "5" },   // lock_pin: HashPin 결과, 빈 글자면 잠금 안 씀
                 { "paste_warning", true }, { "paste_words", new object[0] }, { "ai_sites", new object[0] }, { "tab_sleep_minutes", "60" },
-                { "theme", "auto" }, { "adblock", true }, { "adblock_allow", new object[0] },
+                { "theme", "auto" }, { "adblock", true }, { "adblock_allow", new object[0] }, { "adblock_hosts", new object[0] },
                 { "block_pip", true }, { "http_warning", true }, { "file_warning", true },   // adblock_allow: 광고를 막지 않을 사이트들
             };
         }
@@ -238,8 +238,12 @@ namespace YDBrowser
             "ad.daum.net serv.ds.kakao.com veta.naver.com ads-partners.coupang.com dable.io mobon.net mediacategory.com realclick.co.kr realssp.co.kr adpnut.com adop.cc " +
             "interworksmedia.co.kr cauly.co.kr targetpush.co.kr widerplanet.com nsmartad.com adplex.co.kr exelbid.com meba.kr aedi.ai acrosspf.com").Split(' ');
 
-        // page 에서 부른 url 이 막을 광고인지. 광고 회사 사이트를 직접 연 것이면 막지 않는다
-        public static bool IsAd(string page, string url, IEnumerable<string> allow) { return HostIn(url, AdHosts) && !HostIn(page, AdHosts) && !HostIn(page, allow); }
+        // page 에서 부른 url 이 막을 광고인지. 광고 회사 사이트를 직접 연 것이면 막지 않는다. more: 설정에서 더한 주소
+        public static bool IsAd(string page, string url, IEnumerable<string> allow, IEnumerable<string> more)
+        {
+            var hosts = AdHosts.Concat(more);
+            return HostIn(url, hosts) && !HostIn(page, hosts) && !HostIn(page, allow);
+        }
 
         // 앞뒤 사이는 하이픈·빈칸, 또는 엑셀의 옆 칸(탭)·줄바꿈
         static readonly Regex JuminRe = new Regex(@"(?<![0-9])[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?<gap>[ \u00A0]?[-\u2010-\u2015\u2212]?[ \u00A0]?|\t|\r?\n)[1-8][0-9]{6}(?![0-9])");

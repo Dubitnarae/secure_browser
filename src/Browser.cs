@@ -31,6 +31,7 @@ namespace YDBrowser
         public bool Pinned;      // 고정 탭: 늘 탭 줄 맨 앞에 모여 있다
         public Tab Mate;         // 화면 분할로 나란히 보는 탭 (서로 가리킨다)
         public bool Muted;       // 소리 끔 (웹 엔진이 죽어 화면을 새로 만들어도 이어진다)
+        public readonly HashSet<string> AdFilters = new HashSet<string>();   // 엔진에 알려 달라고 한 광고 주소
         public bool AskFiles;    // 파일을 고르려 할 때 먼저 물어보는 중 (AI 사이트)
         public bool AskingHttp, DeniedHttp;   // http 로 가도 되는지 묻는 중 / 마지막 답이 '취소' (페이지가 되풀이해 보내도 창이 끝없이 뜨지 않게)
         public readonly HashSet<string> Held = new HashSet<string>();   // 이동을 취소한 주소 (광고 틀, 묻고 있는 http). 취소해도 요청은 나가므로 BlockRequests 가 막는다
@@ -47,6 +48,7 @@ namespace YDBrowser
         public CoreWebView2 Core { get { return View.CoreWebView2; } }
 
         public bool Asleep { get { return Is(c => c.IsSuspended); } }
+        public bool Playing { get { return Is(c => c.IsDocumentPlayingAudio); } }   // 소리가 나는 중 (음소거해도 true)
         public bool FullScreen { get { return Is(c => c.ContainsFullScreenElement); } }   // 동영상 등을 전체 화면으로 켬
 
         bool Is(Func<CoreWebView2, bool> what)
@@ -291,6 +293,9 @@ namespace YDBrowser
         protected override void OnOpening(System.ComponentModel.CancelEventArgs e)
         {
             base.OnOpening(e);
+            if (Ui.Dark) Renderer = new DarkMenu();
+            else RenderMode = ToolStripRenderMode.ManagerRenderMode;
+            ForeColor = Ui.Dark ? Ui.T("#202124") : Color.Empty;
             Native.ProtectWindow(Handle);
             Last = this;
         }
@@ -303,7 +308,8 @@ namespace YDBrowser
         {
             Text = title;
             Font = Ui.Font;
-            BackColor = Color.White;
+            BackColor = Ui.T("#ffffff");
+            ForeColor = Ui.T("#202124");
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = MinimizeBox = false;
             ShowInTaskbar = false;
@@ -314,6 +320,53 @@ namespace YDBrowser
         {
             base.OnHandleCreated(e);
             Native.ProtectWindow(Handle);
+            Native.DarkTitle(Handle, Ui.Dark);
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            if (Ui.Dark) Ui.Darken(this);
+            base.OnLoad(e);
+        }
+    }
+
+    // 메시지 상자. 어두운 화면에서는 Windows 의 상자를 어둡게 할 수 없어 같은 일을 하는 창을 대신 띄운다
+    static class MessageBox
+    {
+        public static DialogResult Show(string text, string title, MessageBoxButtons buttons = MessageBoxButtons.OK, MessageBoxIcon icon = MessageBoxIcon.None)
+        {
+            return System.Windows.Forms.MessageBox.Show(text, title, buttons, icon);
+        }
+
+        public static DialogResult Show(IWin32Window owner, string text, string title, MessageBoxButtons buttons = MessageBoxButtons.OK, MessageBoxIcon icon = MessageBoxIcon.None,
+            MessageBoxDefaultButton first = MessageBoxDefaultButton.Button1)
+        {
+            if (!Ui.Dark) return System.Windows.Forms.MessageBox.Show(owner, text, title, buttons, icon, first);
+            using (var d = new Dialog(title) { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(Ui.S(10)) })
+            {
+                var g = new TableLayoutPanel { AutoSize = true, ColumnCount = 2 };
+                var sign = icon == MessageBoxIcon.Warning ? SystemIcons.Warning : icon == MessageBoxIcon.Error ? SystemIcons.Error : icon == MessageBoxIcon.Question ? SystemIcons.Question : SystemIcons.Information;
+                if (icon != MessageBoxIcon.None) g.Controls.Add(new PictureBox { Image = sign.ToBitmap(), SizeMode = PictureBoxSizeMode.AutoSize, Margin = new Padding(Ui.S(6)) });
+                var body = new Label { Text = text, AutoSize = true, MaximumSize = new Size(Ui.S(440), 0), UseMnemonic = false, Margin = new Padding(Ui.S(6), Ui.S(8), Ui.S(6), Ui.S(12)) };
+                g.Controls.Add(body);
+                if (icon == MessageBoxIcon.None) g.SetColumnSpan(body, 2);
+                var row = new FlowLayoutPanel { AutoSize = true, Anchor = AnchorStyles.Right };
+                Action<string, DialogResult> add = (name, result) => row.Controls.Add(new Button { Text = name, DialogResult = result, AutoSize = true });
+                if (buttons == MessageBoxButtons.YesNo) { add("예(&Y)", DialogResult.Yes); add("아니요(&N)", DialogResult.No); }
+                else add("확인", DialogResult.OK);
+                if (buttons == MessageBoxButtons.OKCancel) add("취소", DialogResult.Cancel);
+                g.Controls.Add(row);
+                g.SetColumnSpan(row, 2);
+                d.Controls.Add(g);
+                var chosen = (Button)row.Controls[first == MessageBoxDefaultButton.Button2 ? 1 : 0];
+                d.AcceptButton = chosen;
+                if (buttons != MessageBoxButtons.YesNo) d.CancelButton = (Button)row.Controls[row.Controls.Count - 1];   // Esc
+                d.ActiveControl = chosen;
+                if (icon == MessageBoxIcon.Warning) System.Media.SystemSounds.Exclamation.Play();
+                else if (icon == MessageBoxIcon.Error) System.Media.SystemSounds.Hand.Play();
+                else if (icon != MessageBoxIcon.None) System.Media.SystemSounds.Asterisk.Play();
+                return d.ShowDialog(owner);
+            }
         }
     }
 
@@ -926,6 +979,7 @@ namespace YDBrowser
             c.DocumentTitleChanged += (s, a) => OnTitleChanged(t);
             c.HistoryChanged += (s, a) => { if (t == current) UpdateNavButtons(); };
             c.IsMuted = t.Muted;
+            c.IsDocumentPlayingAudioChanged += (s, a) => strip.Invalidate();
             t.AskFiles = false;   // 웹 엔진이 죽어 새로 만든 화면이면 다시 가로채게
             if (pipPid != c.BrowserProcessId) Native.WatchPip(pipPid = c.BrowserProcessId, BlockPip);   // 웹 엔진이 새로 시작되면 번호가 바뀐다
             c.NavigationStarting += (s, a) =>
@@ -2186,6 +2240,7 @@ namespace YDBrowser
                 if (t.Core == null) continue;
                 ApplyProfile(t.Core.Profile);
                 GuardFiles(t);
+                FilterAds(t, t.Core);
             }
             bmBarItem.Checked = B("show_bookmark_bar");
             RefreshBookmarkBar();
@@ -2201,21 +2256,33 @@ namespace YDBrowser
             return t.Private ? saved.Concat(adAllowPrivate) : saved;
         }
 
+        IEnumerable<string> MoreAds() { return ((object[])Settings["adblock_hosts"]).OfType<string>(); }
+
+        bool IsAd(Tab t, string url) { return Core.IsAd(t.Url, url, AdAllow(t), MoreAds()); }
+
+        // 설정에서 뺀 주소는 알림만 계속 오고 IsAd 가 걸러 막지 않는다
+        void FilterAds(Tab t, CoreWebView2 c)
+        {
+            foreach (string d in Core.AdHosts.Concat(MoreAds()).SelectMany(h => new[] { h + "/*", h + ":*" }))   // 포트가 붙은 주소도
+                if (t.AdFilters.Add(d)) c.AddWebResourceRequestedFilter("*" + d, CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.Document);
+        }
+
         // 광고와, 아직 허락받지 않은 http 이동의 요청을 막는다
         void BlockRequests(Tab t, CoreWebView2 c, CoreWebView2Environment e)
         {
             c.AddWebResourceRequestedFilter("http://*", CoreWebView2WebResourceContext.Document, CoreWebView2WebResourceRequestSourceKinds.Document);
             // 광고 서버로 가는 요청만 여기로 온다 (모든 요청을 받으면 페이지가 느려진다). 주소의 다른 자리에 이름이 있어도 걸리므로 IsAd 로 다시 본다
-            foreach (string d in Core.AdHosts) c.AddWebResourceRequestedFilter("*" + d + "/*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.Document);
+            t.AdFilters.Clear();   // 웹 엔진이 죽어 새로 만든 화면이면 다시
+            FilterAds(t, c);
             c.WebResourceRequested += (s, a) =>
             {
                 if (a.ResourceContext == CoreWebView2WebResourceContext.Document ? !t.Held.Contains(a.Request.Uri)   // 광고를 눌러 이동하는 것은 막지 않는다
-                    : !B("adblock") || !Core.IsAd(t.Url, a.Request.Uri, AdAllow(t))) return;
+                    : !B("adblock") || !IsAd(t, a.Request.Uri)) return;
                 a.Response = e.CreateWebResourceResponse(null, 403, "Blocked", "");
             };
             c.FrameNavigationStarting += (s, a) =>
             {
-                if (!B("adblock") || !Core.IsAd(t.Url, a.Uri, AdAllow(t))) return;
+                if (!B("adblock") || !IsAd(t, a.Uri)) return;
                 t.Held.Add(a.Uri.Split('#')[0]);   // 요청의 주소에는 # 뒤가 없다
                 a.Cancel = true;
             };
@@ -3056,7 +3123,7 @@ namespace YDBrowser
 
     class SettingsDialog : Dialog
     {
-        readonly TextBox home, words, aiSites;
+        readonly TextBox home, words, aiSites, adHosts;
         readonly ComboBox engine, startMode, capture, tracking, lockTime, sleep, theme;
         readonly CheckedListBox allow;
         readonly CheckBox saveHistory, allowDownloads, blur, checkUpdates, pasteWarning, adblock, blockPip, httpWarning, fileWarning;
@@ -3114,6 +3181,8 @@ namespace YDBrowser
             row("", folder);
             aiSites = SiteBox(s["ai_sites"]);
             row("더할 AI 사이트\n(한 줄에 하나)", aiSites);   // 오른쪽에 두면 창이 길어져 작은 화면에서 '저장'이 잘린다
+            adHosts = SiteBox(s["adblock_hosts"]);
+            row("더 막을 광고 주소\n(한 줄에 하나)", adHosts);
 
             g = right;
             lockTime = Combo(Core.LockTimes, (string)s["lock_minutes"]);
@@ -3152,14 +3221,14 @@ namespace YDBrowser
             blockPip = new CheckBox { Text = "'화면 속 화면' 막기 (캡처 방지가 안 걸리는 창)", AutoSize = true, Checked = (bool)s["block_pip"] };
             row("", blockPip);
 
-            columns.Controls.Add(new Label { Text = App.Name + " v" + App.Version + "\n개발자: " + App.Author, AutoSize = true, ForeColor = Ui.Hex("#636e72"), Margin = new Padding(Ui.S(4), Ui.S(10), Ui.S(4), Ui.S(4)) });
+            columns.Controls.Add(new Label { Text = App.Name + " v" + App.Version + "\n개발자: " + App.Author, AutoSize = true, ForeColor = Ui.Sub, Margin = new Padding(Ui.S(4), Ui.S(10), Ui.S(4), Ui.S(4)) });
             var ok = new Button { Text = "저장", DialogResult = DialogResult.OK, AutoSize = true };
             ok.Click += (x, e) =>
             {
-                string wrong = Lines(aiSites).FirstOrDefault(line => Core.SiteName(line) == "");
+                string wrong = Lines(aiSites).Concat(Lines(adHosts)).FirstOrDefault(line => Core.SiteName(line) == "");
                 if (wrong == null) return;
                 DialogResult = DialogResult.None;
-                MessageBox.Show(this, "'더할 AI 사이트'에 주소가 아닌 것이 있습니다.\n\n" + Core.Shorten(wrong, 100) + "\n\nexample.com 처럼 적어 주세요. 회사 안 서버는 http://이름 처럼 적습니다.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "'더할 AI 사이트'나 '더 막을 광고 주소'에 주소가 아닌 것이 있습니다.\n\n" + Core.Shorten(wrong, 100) + "\n\nexample.com 처럼 적어 주세요. 회사 안 서버는 http://이름 처럼 적습니다.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             };
             var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
             var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
@@ -3196,6 +3265,7 @@ namespace YDBrowser
                 { "tab_sleep_minutes", Key(Core.SleepTimes, sleep) }, { "theme", Key(Core.Themes, theme) }, { "adblock", adblock.Checked }, { "block_pip", blockPip.Checked },
                 { "http_warning", httpWarning.Checked }, { "file_warning", fileWarning.Checked },
                 { "paste_warning", pasteWarning.Checked }, { "paste_words", Lines(words).Distinct().ToArray<object>() },
+                { "adblock_hosts", Lines(adHosts).Select(Core.SiteName).Distinct().ToArray<object>() },
                 { "ai_sites", Lines(aiSites).Select(Core.SiteName).Distinct().ToArray<object>() },
             };
         }

@@ -14,7 +14,7 @@ namespace YDBrowser
     {
         public static readonly float Scale = GetScale();
         public static readonly Font Font = new Font("Malgun Gothic", 9f);
-        public static readonly Color Text = Hex("#202124"), Sub = Hex("#5f6368"), Blue = Hex("#1a73e8"), Line = Hex("#dadce0");
+        public static Color Sub { get { return T("#5f6368"); } }   // 설명 글
 
         public static bool Dark;   // 어두운 화면 (MainForm.ApplyTheme 이 정한다)
         static readonly Dictionary<string, string> DarkOf = new Dictionary<string, string>
@@ -24,11 +24,38 @@ namespace YDBrowser
             { "#2c3e50", "#bdc1c6" }, { "#1a73e8", "#8ab4f8" },
         };
 
-        // 밝은 화면의 색을 받아 지금 화면에 맞는 색을 준다. 대화 상자와 메뉴는 늘 밝으므로 쓰지 않는다
+        // 밝은 화면의 색을 받아 지금 화면에 맞는 색을 준다
         public static Color T(string light)
         {
             string dark;
             return Hex(Dark && DarkOf.TryGetValue(light, out dark) ? dark : light);
+        }
+
+        [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string ids);
+
+        // 대화 상자 안의 입력칸·목록·단추를 어둡게 (글자색과 바탕은 창에서 물려받는다)
+        public static void Darken(Control parent)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                var b = c as Button;
+                var combo = c as ComboBox;
+                if (b != null)
+                {
+                    b.FlatStyle = FlatStyle.Flat;
+                    b.BackColor = T("#e8eaed");
+                    b.FlatAppearance.BorderColor = T("#c4c7cc");
+                }
+                if (combo != null) combo.FlatStyle = FlatStyle.Flat;
+                if (c is TextBox) ((TextBox)c).BorderStyle = BorderStyle.FixedSingle;
+                if (combo != null || c is TextBox || c is ListBox)
+                {
+                    c.BackColor = T("#f1f3f4");
+                    c.ForeColor = T("#202124");
+                    SetWindowTheme(c.Handle, "DarkMode_Explorer", null);   // 스크롤 막대. 예전 Windows 에서는 밝은 채로 남는다
+                }
+                Darken(c);
+            }
         }
 
         static float GetScale()
@@ -66,6 +93,38 @@ namespace YDBrowser
             }
             p.CloseFigure();
             return p;
+        }
+    }
+
+    // 어두운 화면의 메뉴
+    class DarkMenu : ToolStripProfessionalRenderer
+    {
+        public DarkMenu() : base(new Colors()) { RoundedEdges = false; }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            if (e.Item.Enabled) base.OnRenderItemText(e);
+            else TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, Ui.T("#9aa0a6"), e.TextFormat);   // 원래는 시스템의 회색이라 어두운 바탕에서 안 읽힌다
+        }
+
+        class Colors : ProfessionalColorTable
+        {
+            static readonly Color Back = Ui.Hex("#35363a"), Hot = Ui.Hex("#4a4b50"), Edge = Ui.Hex("#5f6368"), Check = Ui.Hex("#8ab4f8");
+            public override Color ToolStripDropDownBackground { get { return Back; } }
+            public override Color ImageMarginGradientBegin { get { return Back; } }
+            public override Color ImageMarginGradientMiddle { get { return Back; } }
+            public override Color ImageMarginGradientEnd { get { return Back; } }
+            public override Color MenuBorder { get { return Edge; } }
+            public override Color MenuItemBorder { get { return Hot; } }
+            public override Color MenuItemSelected { get { return Hot; } }
+            public override Color MenuItemSelectedGradientBegin { get { return Hot; } }
+            public override Color MenuItemSelectedGradientEnd { get { return Hot; } }
+            public override Color SeparatorDark { get { return Edge; } }
+            public override Color SeparatorLight { get { return Back; } }
+            public override Color CheckBackground { get { return Check; } }   // 체크 그림이 검은색이라 밝은 바탕
+            public override Color CheckSelectedBackground { get { return Check; } }
+            public override Color CheckPressedBackground { get { return Check; } }
+            public override Color ButtonSelectedBorder { get { return Check; } }
         }
     }
 
@@ -165,6 +224,8 @@ namespace YDBrowser
             return -1;
         }
 
+        static string Sound(Tab t) { return t.Muted ? "🔇 " : t.Playing ? "🔊 " : ""; }
+
         bool ShowClose(int i) { return !Tabs[i].Pinned && (i == Current || i == hover || TabRect(i).Width >= Ui.S(90)); }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -187,10 +248,12 @@ namespace YDBrowser
                     if (t.Pinned) x = r.X + (r.Width - s) / 2;
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                     g.DrawImage(t.Icon, new Rectangle(x, r.Top + (r.Height - s) / 2, s, s));
+                    if (t.Pinned) using (var f = new Font("Segoe UI Symbol", 7f))   // 고정 탭은 글자 자리가 없어 아이콘 오른쪽 위에
+                        TextRenderer.DrawText(g, Sound(t).Trim(), f, new Point(x + s - Ui.S(3), r.Top + Ui.S(1)), dark ? Color.White : Ui.T("#5f6368"), TextFormatFlags.NoPadding);
                     x += s + Ui.S(6);
                 }
                 int right = ShowClose(i) ? CloseRect(i).Left - Ui.S(2) : r.Right - Ui.S(6);
-                if (!t.Pinned || t.Icon == null) TextRenderer.DrawText(g, (t.Muted ? "🔇 " : "") + t.Title, Font, new Rectangle(x, r.Top, Math.Max(0, right - x), r.Height),
+                if (!t.Pinned || t.Icon == null) TextRenderer.DrawText(g, Sound(t) + t.Title, Font, new Rectangle(x, r.Top, Math.Max(0, right - x), r.Height),
                     dark ? Color.White : Ui.T(i == Current ? "#202124" : t.Asleep ? "#9aa0a6" : "#5f6368"), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
                 if (ShowClose(i))
                 {
@@ -222,7 +285,7 @@ namespace YDBrowser
                 hover = h; hoverClose = hc; hoverNew = hn;
                 Invalidate();
             }
-            string t = h >= 0 ? (hc ? "탭 닫기 (Ctrl+W)" : Tabs[h].Title + (Tabs[h].Private ? " (시크릿)" : "") + (Tabs[h].Muted ? " (음소거)" : "") + (Tabs[h].Asleep ? " (재움)" : "")) : hn ? "새 탭 (Ctrl+T)" : "";
+            string t = h >= 0 ? (hc ? "탭 닫기 (Ctrl+W)" : Tabs[h].Title + (Tabs[h].Private ? " (시크릿)" : "") + (Tabs[h].Muted ? " (음소거)" : Tabs[h].Playing ? " (소리 남)" : "") + (Tabs[h].Asleep ? " (재움)" : "")) : hn ? "새 탭 (Ctrl+T)" : "";
             if (t != tipText) { tipText = t; tip.SetToolTip(this, t); }
             base.OnMouseMove(e);
         }
