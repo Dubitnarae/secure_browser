@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -18,6 +19,7 @@ namespace YDBrowser
         public const int MaxHistory = 1000;          // 방문 기록 최대 보관 개수 (넘으면 오래된 것부터 삭제)
         public const int MaxTabs = 20;               // 동시에 열 수 있는 탭 수
         public const int BookmarkBarMax = 10;        // 북마크바에 보여줄 북마크 수 (나머지는 » 버튼)
+        public const int FolderMenuMax = 30;         // 폴더 메뉴에 보여줄 북마크 수 (수백 개면 메뉴를 여는 데 수십 초 걸린다, 나머지는 목록 창)
         public const int ClosedTabsMax = 10;         // '닫은 탭 다시 열기'로 기억할 탭 수
         public const int SuggestHistoryMax = 300;    // 주소창 추천에 쓸 최근 방문 기록 수
         public const long LogMaxBytes = 1000000;     // 보안 로그가 이 크기를 넘으면 새 파일로 교체
@@ -52,6 +54,11 @@ namespace YDBrowser
             { "0", "자동으로 잠그지 않음" }, { "1", "1분" }, { "5", "5분" }, { "10", "10분" }, { "30", "30분" },
         };
 
+        public static readonly Dictionary<string, string> SleepTimes = new Dictionary<string, string>
+        {
+            { "0", "재우지 않음" }, { "30", "30분" }, { "60", "1시간" }, { "120", "2시간" },
+        };
+
         public static Dictionary<string, object> DefaultSettings()
         {
             return new Dictionary<string, object>
@@ -62,7 +69,7 @@ namespace YDBrowser
                 { "blur_on_inactive", false }, { "show_bookmark_bar", true }, { "check_updates", true },
                 { "last_update_check", "" }, { "capture_tool_allow", new object[0] },   // 감지해도 알리지 않을 프로그램 이름들
                 { "tracking_prevention", "balanced" }, { "lock_pin", "" }, { "lock_minutes", "5" },   // lock_pin: HashPin 결과, 빈 글자면 잠금 안 씀
-                { "paste_warning", true }, { "paste_words", new object[0] },
+                { "paste_warning", true }, { "paste_words", new object[0] }, { "tab_sleep_minutes", "60" },
             };
         }
 
@@ -95,6 +102,7 @@ namespace YDBrowser
             if (!StartModes.ContainsKey((string)s["start_mode"])) s["start_mode"] = "home";
             if (!TrackingLevels.ContainsKey((string)s["tracking_prevention"])) s["tracking_prevention"] = "balanced";
             if (!LockTimes.ContainsKey((string)s["lock_minutes"])) s["lock_minutes"] = "5";
+            if (!SleepTimes.ContainsKey((string)s["tab_sleep_minutes"])) s["tab_sleep_minutes"] = "60";
             return s;
         }
 
@@ -197,7 +205,7 @@ namespace YDBrowser
         public static bool HtmlHasText(string html)
         {
             string body = html.Substring(Math.Max(0, html.IndexOf("<!--StartFragment", StringComparison.Ordinal)));   // 앞의 머리말·주소는 빼고
-            return html == "" || !string.IsNullOrWhiteSpace(System.Net.WebUtility.HtmlDecode(Regex.Replace(body, "<[^<>]*>", "")));
+            return html == "" || !string.IsNullOrWhiteSpace(WebUtility.HtmlDecode(Regex.Replace(body, "<[^<>]*>", "")));
         }
 
         // 카드번호 끝자리 검증
@@ -308,6 +316,49 @@ namespace YDBrowser
             if (lower.StartsWith("https://")) return new[] { "🔒", "암호화된 연결(https)입니다." };
             if (lower.StartsWith("http://")) return new[] { "⚠️", "암호화되지 않은 연결(http)입니다. 비밀번호나 개인정보를 입력하지 마세요." };
             return new[] { "", "" };
+        }
+
+        // ---------------------------------------------------------------- 북마크
+        public static string Shorten(string s, int max) { return s.Length <= max ? s : s.Substring(0, max - 1) + "…"; }
+
+        // 빈칸으로 나눈 낱말이 모두 들어 있는지
+        public static bool HasWords(string text, string words)
+        {
+            return words.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries).All(w => text.IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        public static Dictionary<string, object> Bookmark(string title, string url, string folder)
+        {
+            return new Dictionary<string, object> { { "title", title }, { "url", url }, { "folder", folder } };
+        }
+
+        const string TagRest = @"(?>(?:""[^""]*""|[^"">])*)>";   // 따옴표 안의 > 는 태그 끝이 아니다
+        static readonly Regex BookmarkRe = new Regex(@"<H3(?<h3>" + TagRest + @")(?<folder>.*?)</H3>|<A\s(?<a>" + TagRest + @")(?<title>.*?)</A>|<(?<end>/?)DL\b", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        static readonly Regex HrefRe = new Regex(@"\bHREF=""([^""]*)""", RegexOptions.IgnoreCase);
+
+        // 크롬·엣지·파이어폭스·웨일이 내보내는 북마크 HTML. 겹친 폴더는 "위/아래" 이름 하나로, 북마크바 폴더의 것은 폴더 없이
+        public static List<Dictionary<string, object>> ParseBookmarks(string html)
+        {
+            var found = new List<Dictionary<string, object>>();
+            var path = new Stack<string>();
+            string next = "";   // 다음 <DL> 의 폴더
+            foreach (Match m in BookmarkRe.Matches(html))
+            {
+                string here = path.Count > 0 ? path.Peek() : "";
+                if (m.Groups["h3"].Success)
+                {
+                    string name = WebUtility.HtmlDecode(m.Groups["folder"].Value).Trim();
+                    next = m.Groups["h3"].Value.IndexOf("PERSONAL_TOOLBAR_FOLDER=\"true\"", StringComparison.OrdinalIgnoreCase) >= 0 ? "" : here == "" ? name : here + "/" + name;
+                }
+                else if (m.Groups["a"].Success)
+                {
+                    string url = WebUtility.HtmlDecode(HrefRe.Match(m.Groups["a"].Value).Groups[1].Value).Trim(), title = WebUtility.HtmlDecode(m.Groups["title"].Value).Trim();
+                    if (HasScheme(url)) found.Add(Bookmark(title != "" ? title : url, url, here));   // javascript: 북마크나 chrome:// 같은 내부 주소는 뺀다
+                }
+                else if (m.Groups["end"].Value == "") path.Push(next);
+                else if (path.Count > 0) path.Pop();
+            }
+            return found;
         }
 
         // ---------------------------------------------------------------- 저장 데이터 암호화 (Windows DPAPI)

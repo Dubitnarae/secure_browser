@@ -18,8 +18,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.5.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.5.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.6.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.6.0.0")]
 
 namespace YDBrowser
 {
@@ -143,7 +143,7 @@ namespace YDBrowser
             var tests = new Dictionary<string, Action>
             {
                 { "주소창 입력 해석", Resolve }, { "버전·연결 표시", VersionsAndIcon }, { "암호화 저장", Store }, { "잠긴 파일", LockedFiles },
-                { "설정 검사", SettingsCheck }, { "잠금 PIN", Pin }, { "AI 붙여넣기 검사", Paste }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan },
+                { "설정 검사", SettingsCheck }, { "잠금 PIN", Pin }, { "AI 붙여넣기 검사", Paste }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan }, { "북마크 가져오기", Bookmarks },
                 { "웹 엔진", Engine }, { "화면·단축키", Window },
             };
             foreach (var t in tests)
@@ -181,7 +181,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.5", "버전 표기 " + App.Version);
+            Check(App.Version == "2.6", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -361,6 +361,9 @@ namespace YDBrowser
                 f.TabList.Add(new Tab(true) { Pending = "https://secret.com/" });
                 f.SaveTabs();
                 Check(((object[])saved()).SequenceEqual(new object[] { "https://a.com/" }), "시크릿 탭은 저장하지 않음");
+                f.TabList.Insert(0, new Tab { Pending = "https://pin.com/", Pinned = true });
+                f.SaveTabs();
+                Check(((object[])saved()).SequenceEqual(new object[] { "https://pin.com/", "https://a.com/" }) && ((Dictionary<string, object>)Core.LoadStore(p)["session"])["pinned"].Equals(1), "고정 탭 수 저장");
                 f.Settings["save_history"] = false;
                 f.SaveTabs();
                 Check(saved() == null, "기록 저장을 끄면 탭도 저장하지 않음");
@@ -371,6 +374,22 @@ namespace YDBrowser
                 Check(kept && saved() != null, "저장에 실패한 탭은 다음에 다시 저장");
             }
             Directory.Delete(d, true);
+        }
+
+        static void Bookmarks()
+        {
+            string html = "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n" +
+                "  <DT><H3 ADD_DATE=\"1\" PERSONAL_TOOLBAR_FOLDER=\"true\">북마크바</H3>\n  <DL><p>\n" +
+                "    <DT><A HREF=\"https://a.com/?x=1&amp;y=2\" ADD_DATE=\"1\" ICON=\"data:image/png;base64,AA==\">가 &lt;나&gt; &amp; 다</A>\n" +
+                "    <DT><H3>일</H3>\n    <DL><p>\n      <DT><A HREF=\"https://b.com/\"></A>\n      <DT><H3>자료</H3>\n      <DL><p>\n        <DT><A HREF=\"http://c.com/\">C</A>\n      </DL><p>\n" +
+                "      <DT><A HREF=\"https://d.com/\">D</A>\n    </DL><p>\n    <DT><A HREF=\"javascript:if(1>0)alert('x')\">스크립트</A>\n    <DT><A HREF=\"chrome://settings/\">설정</A>\n  </DL><p>\n" +
+                "  <dt><a href=\"https://e.com/\">E</a>\n</DL><p>\n";
+            var l = Core.ParseBookmarks(html);
+            Check(string.Join("|", l.Select(b => b["folder"] + ">" + b["title"] + ">" + b["url"])) ==
+                ">가 <나> & 다>https://a.com/?x=1&y=2|일>https://b.com/>https://b.com/|일/자료>C>http://c.com/|일>D>https://d.com/|>E>https://e.com/", "크롬 형식 읽기 (폴더·글자·뺄 주소)");
+            Check(Core.ParseBookmarks("").Count == 0 && Core.ParseBookmarks("<html><body><a href='x'>그냥 웹 문서</a></DL></DL>").Count == 0, "북마크 파일이 아닌 것");
+            Check(Core.ParseBookmarks("<A " + new string('"', 200001) + new string('<', 200000)).Count == 0, "깨진 파일에서 멈추지 않음");
+            Check(Core.HasWords("2027-01-01  네이버 지도  https://map.naver.com", "지도 NAVER") && !Core.HasWords("네이버 지도", "지도 구글") && Core.HasWords("x", " "), "목록에서 찾기");
         }
 
         static void Rotate()

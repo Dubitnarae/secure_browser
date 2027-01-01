@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Linq;
 using System.Reflection;
 using System.Windows.Forms;
 
@@ -122,16 +123,12 @@ namespace YDBrowser
             Font = Ui.Font;
         }
 
-        int TabWidth()
-        {
-            int n = Math.Max(1, Tabs.Count);
-            return Math.Max(Ui.S(44), Math.Min(Ui.S(220), (Width - Ui.S(16) - Ui.S(40)) / n));
-        }
-
+        // 고정 탭은 늘 맨 앞에 있고, 아이콘만 보이게 좁다
         public Rectangle TabRect(int i)
         {
-            int w = TabWidth();
-            return new Rectangle(Ui.S(8) + i * w, Ui.S(6), w - Ui.S(2), Height - Ui.S(6));
+            int p = Tabs.Count(t => t.Pinned), small = Ui.S(44);
+            int w = Math.Max(small, Math.Min(Ui.S(220), (Width - Ui.S(16) - Ui.S(40) - p * small) / Math.Max(1, Tabs.Count - p)));
+            return new Rectangle(Ui.S(8) + Math.Min(i, p) * small + Math.Max(0, i - p) * w, Ui.S(6), (i < p ? small : w) - Ui.S(2), Height - Ui.S(6));
         }
 
         Rectangle CloseRect(int i)
@@ -154,7 +151,7 @@ namespace YDBrowser
             return -1;
         }
 
-        bool ShowClose(int i) { return i == Current || i == hover || TabRect(i).Width >= Ui.S(90); }
+        bool ShowClose(int i) { return !Tabs[i].Pinned && (i == Current || i == hover || TabRect(i).Width >= Ui.S(90)); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -164,22 +161,23 @@ namespace YDBrowser
             for (int i = 0; i < Tabs.Count; i++)
             {
                 var r = TabRect(i);
-                bool dark = Tabs[i].Private;   // 시크릿 탭은 어두운 색
-                if (i == Current || i == hover || dark)
-                    using (var b = new SolidBrush(dark ? Ui.Hex(i == Current ? "#3c4043" : i == hover ? "#6b6f74" : "#80868b") : i == Current ? Color.White : Ui.Hex("#eceff3")))
+                var t = Tabs[i];
+                bool dark = t.Private, shown = i == Current || (t.Mate != null && Tabs.IndexOf(t.Mate) == Current);   // 시크릿 탭은 어두운 색, 화면 분할의 옆 탭도 지금 탭처럼
+                if (shown || i == hover || dark)
+                    using (var b = new SolidBrush(dark ? Ui.Hex(shown ? "#3c4043" : i == hover ? "#6b6f74" : "#80868b") : shown ? Color.White : Ui.Hex("#eceff3")))
                     using (var p = Ui.Round(r, Ui.S(9), true)) g.FillPath(b, p);
                 int x = r.X + Ui.S(10);
-                var t = Tabs[i];
-                if (t.Icon != null && r.Width >= Ui.S(60))
+                if (t.Icon != null && (t.Pinned || r.Width >= Ui.S(60)))
                 {
                     int s = Ui.S(16);
+                    if (t.Pinned) x = r.X + (r.Width - s) / 2;
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                     g.DrawImage(t.Icon, new Rectangle(x, r.Top + (r.Height - s) / 2, s, s));
                     x += s + Ui.S(6);
                 }
                 int right = ShowClose(i) ? CloseRect(i).Left - Ui.S(2) : r.Right - Ui.S(6);
-                TextRenderer.DrawText(g, t.Title, Font, new Rectangle(x, r.Top, Math.Max(0, right - x), r.Height),
-                    dark ? Color.White : i == Current ? Ui.Text : Ui.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                if (!t.Pinned || t.Icon == null) TextRenderer.DrawText(g, t.Title, Font, new Rectangle(x, r.Top, Math.Max(0, right - x), r.Height),
+                    dark ? Color.White : i == Current ? Ui.Text : t.Asleep ? Ui.Hex("#9aa0a6") : Ui.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
                 if (ShowClose(i))
                 {
                     var c = CloseRect(i);
@@ -199,9 +197,9 @@ namespace YDBrowser
         {
             int h = HitTab(e.Location);
             bool hc = h >= 0 && ShowClose(h) && CloseRect(h).Contains(e.Location), hn = NewRect().Contains(e.Location);
-            if (dragFrom >= 0 && e.Button == MouseButtons.Left && h >= 0 && h != dragFrom)
+            if (dragFrom >= 0 && e.Button == MouseButtons.Left && h >= 0 && h != dragFrom && dragFrom < Tabs.Count && Tabs[h].Pinned == Tabs[dragFrom].Pinned)
             {
-                var m = Moved;   // 끌어서 순서 바꾸기
+                var m = Moved;   // 끌어서 순서 바꾸기 (고정 탭은 고정 탭끼리만)
                 if (m != null) m(dragFrom, h);
                 dragFrom = h;
             }
@@ -210,7 +208,7 @@ namespace YDBrowser
                 hover = h; hoverClose = hc; hoverNew = hn;
                 Invalidate();
             }
-            string t = h >= 0 ? (hc ? "탭 닫기 (Ctrl+W)" : Tabs[h].Title + (Tabs[h].Private ? " (시크릿)" : "")) : hn ? "새 탭 (Ctrl+T)" : "";
+            string t = h >= 0 ? (hc ? "탭 닫기 (Ctrl+W)" : Tabs[h].Title + (Tabs[h].Private ? " (시크릿)" : "") + (Tabs[h].Asleep ? " (재움)" : "")) : hn ? "새 탭 (Ctrl+T)" : "";
             if (t != tipText) { tipText = t; tip.SetToolTip(this, t); }
             base.OnMouseMove(e);
         }
