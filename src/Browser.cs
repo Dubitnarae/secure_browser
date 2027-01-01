@@ -30,6 +30,8 @@ namespace YDBrowser
         public readonly bool Private;   // 시크릿 탭: 주소를 기록·탭 저장·로그 어디에도 남기지 않는다
         public bool Pinned;      // 고정 탭: 늘 탭 줄 맨 앞에 모여 있다
         public Tab Mate;         // 화면 분할로 나란히 보는 탭 (서로 가리킨다)
+        public bool Muted;       // 소리 끔 (웹 엔진이 죽어 화면을 새로 만들어도 이어진다)
+        public readonly HashSet<string> AdFrames = new HashSet<string>();   // 이 페이지에서 막은 광고 틀(iframe)의 주소
         public double LastUsed;  // 마지막으로 보였거나 소리·다운로드가 있던 때 (MainForm.clock 초)
 
         public Tab(bool isPrivate = false)
@@ -102,6 +104,22 @@ namespace YDBrowser
         {
             var i = new LASTINPUTINFO { cbSize = 8 };
             return GetLastInputInfo(ref i) ? ((uint)Environment.TickCount - i.dwTime) / 1000.0 : 0;
+        }
+
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int what, ref int value, int size);
+
+        public static void DarkTitle(IntPtr hwnd, bool dark)
+        {
+            int on = dark ? 1 : 0;
+            try { DwmSetWindowAttribute(hwnd, 20, ref on, 4); }   // DWMWA_USE_IMMERSIVE_DARK_MODE. 예전 Windows 에서는 무시된다
+            catch (Exception) { }
+        }
+
+        // Windows 설정의 '앱 모드'가 어둡게인지
+        public static bool WindowsDark()
+        {
+            try { return (Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) as int? ?? 1) == 0; }
+            catch (Exception) { return false; }
         }
 
         [DllImport("user32.dll")] public static extern bool IsClipboardFormatAvailable(uint format);
@@ -258,17 +276,17 @@ namespace YDBrowser
 
         // 화면 부품
         readonly Panel page = new Panel { Dock = DockStyle.Fill };
-        readonly Panel webHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
-        readonly Panel divider = new Panel { Visible = false, Cursor = Cursors.VSplit, BackColor = Ui.Line };   // 화면 분할의 가운데 막대
+        readonly Panel webHost = new Panel { Dock = DockStyle.Fill };
+        readonly Panel divider = new Panel { Visible = false, Cursor = Cursors.VSplit };   // 화면 분할의 가운데 막대
         readonly System.Windows.Forms.Timer splitTimer = new System.Windows.Forms.Timer { Interval = 100 };   // 화면 분할 동안만: 누른 쪽을 지금 탭으로
         double splitAt = 0.5;
         readonly TabStrip strip = new TabStrip { Dock = DockStyle.Top };
-        readonly Panel toolbar = new Panel { Dock = DockStyle.Top, BackColor = Color.White };
-        readonly FlowLayoutPanel bmBar = new FlowLayoutPanel { Dock = DockStyle.Top, BackColor = Color.White, AutoSize = true, WrapContents = false };
+        readonly Panel toolbar = new Panel { Dock = DockStyle.Top };
+        readonly FlowLayoutPanel bmBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = false };
         readonly ProgressBarLine progress = new ProgressBarLine { Dock = DockStyle.Top };
-        readonly Panel findBar = new Panel { Dock = DockStyle.Bottom, BackColor = Color.White, Visible = false };
+        readonly Panel findBar = new Panel { Dock = DockStyle.Bottom, Visible = false };
         readonly TextBox findInput = new TextBox { Font = new Font("Malgun Gothic", 10f) };
-        readonly Label findCount = new Label { AutoSize = true, ForeColor = Ui.Sub };
+        readonly Label findCount = new Label { AutoSize = true };
         readonly Label status = new Label { Dock = DockStyle.Bottom, Visible = false, AutoSize = false, TextAlign = ContentAlignment.MiddleLeft };
         readonly System.Windows.Forms.Timer statusTimer = new System.Windows.Forms.Timer();
         readonly Label cover = new Label { Dock = DockStyle.Fill, Visible = false, BackColor = Ui.Hex("#202124"), ForeColor = Color.White,
@@ -276,10 +294,11 @@ namespace YDBrowser
         readonly Panel lockPanel = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Ui.Hex("#202124") };
         readonly TextBox lockBox = new TextBox { UseSystemPasswordChar = true, Font = new Font("Malgun Gothic", 14f), TextAlign = HorizontalAlignment.Center, AccessibleName = "PIN" };
         readonly Label lockNote = new Label { AutoSize = false, ForeColor = Ui.Hex("#f28b82"), TextAlign = ContentAlignment.MiddleCenter };
-        readonly Panel logPanel = new Panel { Dock = DockStyle.Right, Visible = false, BackColor = Color.White };
-        readonly Splitter logSplit = new Splitter { Dock = DockStyle.Right, Visible = false, BackColor = Ui.Line };
+        readonly Panel logPanel = new Panel { Dock = DockStyle.Right, Visible = false };
+        readonly Splitter logSplit = new Splitter { Dock = DockStyle.Right, Visible = false };
+        readonly Label logHead = new Label { Text = "Security Logs", Dock = DockStyle.Top, Height = Ui.S(26), TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(Ui.S(6), 0, 0, 0) };
         readonly TextBox logView = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill,
-            BorderStyle = BorderStyle.None, BackColor = Color.White, ForeColor = Ui.Hex("#2c3e50"), Font = new Font("Consolas", 9f) };
+            BorderStyle = BorderStyle.None, Font = new Font("Consolas", 9f) };
         readonly ListBox suggest = new ListBox { Visible = false, IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle };
         readonly List<string> suggestUrls = new List<string>();
         readonly Label exitFull = new Label { Visible = false, AutoSize = true, BackColor = Ui.Hex("#202124"), ForeColor = Color.White,
@@ -288,7 +307,8 @@ namespace YDBrowser
         double fullSince;
         Omnibox omni;
         IconButton backBtn, fwdBtn, reloadBtn;
-        ToolStripMenuItem bmBarItem, logItem, protectItem, splitItem;
+        ToolStripMenuItem bmBarItem, logItem, protectItem, splitItem, adItem;
+        readonly HashSet<string> adAllowPrivate = new HashSet<string>();   // 시크릿 탭에서 광고를 허용한 사이트 (파일에 적지 않는다)
         readonly Label protectBand = new Label { Dock = DockStyle.Top, Visible = false, BackColor = Ui.Hex("#d93025"), ForeColor = Color.White,
             TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand, Text = "⚠ 캡처 방지가 꺼져 있습니다. 이 화면이 캡처될 수 있습니다. (여기를 누르면 다시 켜집니다)" };
 
@@ -300,7 +320,6 @@ namespace YDBrowser
             logFile = Path.Combine(dir ?? App.BaseDir, "security.log");
             Text = App.Name + " - 보안 모드";
             Font = Ui.Font;
-            BackColor = Color.White;
             Size = new Size(Ui.S(1200), Ui.S(900));
             StartPosition = FormStartPosition.CenterScreen;
             KeyPreview = true;
@@ -316,7 +335,7 @@ namespace YDBrowser
             webHost.Resize += (s, e) => { if (current != null && current.Mate != null) Arrange(); };
             webHost.Paint += (s, e) =>   // 분할 중이면 지금 탭(주소창이 가리키는 쪽) 위에 파란 줄. 하나만 보일 때는 웹 화면에 덮여 안 보인다
             {
-                if (current != null) using (var b = new SolidBrush(Ui.Blue)) e.Graphics.FillRectangle(b, current.View.Left, 0, current.View.Width, current.View.Top);
+                if (current != null) using (var b = new SolidBrush(Ui.T("#1a73e8"))) e.Graphics.FillRectangle(b, current.View.Left, 0, current.View.Width, current.View.Top);
             };
             splitTimer.Tick += (s, e) => FollowFocus();
             divider.MouseMove += (s, e) =>
@@ -333,12 +352,9 @@ namespace YDBrowser
             page.Controls.Add(status);
             status.Height = Ui.S(24);
             status.Padding = new Padding(Ui.S(8), 0, 0, 0);
-            ResetStatusColor();
             statusTimer.Tick += (s, e) => { statusTimer.Stop(); status.Visible = false; ResetStatusColor(); };
             bmBar.Padding = new Padding(Ui.S(8), Ui.S(1), Ui.S(8), Ui.S(3));
 
-            var logHead = new Label { Text = "Security Logs", Dock = DockStyle.Top, Height = Ui.S(26), TextAlign = ContentAlignment.MiddleLeft,
-                Padding = new Padding(Ui.S(6), 0, 0, 0), BackColor = Ui.Hex("#f1f3f4") };
             var logClose = new IconButton("✕", "로그 창 닫기", 22, 8f) { Dock = DockStyle.Right };
             logClose.Click += (s, e) => ToggleLogWindow();
             logHead.Controls.Add(logClose);
@@ -374,8 +390,25 @@ namespace YDBrowser
                 TabsMoved();
             };
             suggest.MouseClick += (s, e) => ChooseSuggestion();
+            ApplyTheme();
             RefreshBookmarkBar();
             RestoreWindowBounds();
+        }
+
+        // 밝은 화면·어두운 화면. 웹 페이지의 색은 ApplyProfile 이 사이트에 알린다 (어두운 화면을 만들어 둔 사이트만 바뀐다)
+        void ApplyTheme()
+        {
+            Ui.Dark = S("theme") == "dark" || (S("theme") == "auto" && Native.WindowsDark());
+            foreach (var c in new Control[] { this, webHost, toolbar, bmBar, findBar, findInput, logPanel, logView, suggest }) c.BackColor = Ui.T("#ffffff");
+            foreach (var c in new Control[] { findInput, suggest, logHead }) c.ForeColor = Ui.T("#202124");
+            divider.BackColor = logSplit.BackColor = progress.BackColor = Ui.T("#dadce0");
+            findCount.ForeColor = Ui.T("#5f6368");
+            logView.ForeColor = Ui.T("#2c3e50");
+            logHead.BackColor = Ui.T("#f1f3f4");
+            if (!statusTimer.Enabled) ResetStatusColor();
+            omni.Restyle();
+            if (IsHandleCreated) Native.DarkTitle(Handle, Ui.Dark);
+            Invalidate(true);
         }
 
         // ---------- 데이터 저장/불러오기 ----------
@@ -508,6 +541,8 @@ namespace YDBrowser
             m.Items.Add(new ToolStripSeparator());
             add("북마크 목록", "", ShowBookmarks);
             add("북마크 가져오기…", "", ImportBookmarks);
+            add("백업 만들기…", "", MakeBackup);
+            add("백업 불러오기…", "", RestoreBackup);
             bmBarItem = add("북마크바 표시", "Ctrl+Shift+B", ToggleBookmarkBar);
             bmBarItem.Checked = B("show_bookmark_bar");
             add("방문 기록", "Ctrl+H", ShowHistory);
@@ -515,6 +550,12 @@ namespace YDBrowser
             add("다운로드 목록", "Ctrl+J", ShowDownloads);
             add("인터넷 사용 기록 삭제…", "Ctrl+Shift+Del", ClearBrowsingData);
             add("사이트 권한…", "", ShowPermissions);
+            adItem = add("이 사이트의 광고 차단", "", ToggleAds);
+            m.Opening += (s, e) =>
+            {
+                adItem.Enabled = B("adblock") && current != null && Core.HostOf(current.Url) != "";
+                adItem.Checked = adItem.Enabled && !Core.HostIn(current.Url, AdAllow(current));
+            };
             m.Items.Add(new ToolStripSeparator());
             add("페이지에서 찾기", "Ctrl+F", ShowFindBar);
             add("확대", "Ctrl++", () => Zoom(0.1));
@@ -533,7 +574,7 @@ namespace YDBrowser
         Control BuildFindBar()
         {
             findBar.Height = Ui.S(44);
-            findBar.Paint += (s, e) => { using (var p = new Pen(Ui.Line)) e.Graphics.DrawLine(p, 0, 0, findBar.Width, 0); };
+            findBar.Paint += (s, e) => { using (var p = new Pen(Ui.T("#dadce0"))) e.Graphics.DrawLine(p, 0, 0, findBar.Width, 0); };
             findInput.TextChanged += (s, e) => FindText(findInput.Text, false, true);
             findInput.KeyDown += (s, e) =>
             {
@@ -599,13 +640,13 @@ namespace YDBrowser
                 more.Click += (s, e) => ShowBookmarks();
                 bmBar.Controls.Add(more);
             }
-            bmBar.Visible = true;
+            bmBar.Visible = !fullscreen;
             bmBar.ResumeLayout();
         }
 
         IconButton MakeBmButton(string text, string tip)
         {
-            var b = new IconButton(text, tip, 26, 9f) { Round = false, Fore = Ui.Hex("#3c4043"), Font = Ui.Font, Margin = new Padding(Ui.S(1)) };
+            var b = new IconButton(text, tip, 26, 9f) { Round = false, Fore = "#3c4043", Font = Ui.Font, Margin = new Padding(Ui.S(1)) };
             b.Width = TextRenderer.MeasureText(text, Ui.Font).Width + Ui.S(16);
             return b;
         }
@@ -649,8 +690,8 @@ namespace YDBrowser
 
         void ResetStatusColor()
         {
-            status.BackColor = Ui.Hex("#f1f3f4");
-            status.ForeColor = Ui.Hex("#3c4043");
+            status.BackColor = Ui.T("#f1f3f4");
+            status.ForeColor = Ui.T("#3c4043");
         }
 
         // 크롬처럼 평소에는 숨기고, 알림이 있을 때만 잠깐 보인다
@@ -740,6 +781,7 @@ namespace YDBrowser
             AddLog("브라우저 시작 (v" + App.Version + ")");
             if (S("lock_pin") != "") Lock("시작");   // 껐다 켜서 잠금을 푸는 일이 없게
             if (startupNotice != null) AddLog("⚠️ " + startupNotice);
+            Native.DarkTitle(Handle, Ui.Dark);
             string mode = Native.ProtectWindow(Handle);
             ShowProtection(mode != null);
             if (mode != null) AddLog("화면 캡처 방지 적용됨 (" + mode + ")");
@@ -812,7 +854,9 @@ namespace YDBrowser
             c.SourceChanged += (s, a) => OnUrlChanged(t);
             c.DocumentTitleChanged += (s, a) => OnTitleChanged(t);
             c.HistoryChanged += (s, a) => { if (t == current) UpdateNavButtons(); };
-            c.NavigationStarting += (s, a) => OnLoadProgress(t, 15);
+            c.IsMuted = t.Muted;
+            c.NavigationStarting += (s, a) => { t.AdFrames.Clear(); OnLoadProgress(t, 15); };
+            BlockAds(t, c, e);
             c.ContentLoading += (s, a) => OnLoadProgress(t, 60);
             c.NavigationCompleted += (s, a) => OnLoadProgress(t, 100);
             c.FaviconChanged += async (s, a) =>
@@ -850,7 +894,7 @@ namespace YDBrowser
                 await ResetPermissions(c.Profile, true);
                 if (!B("permissions_reset")) { Settings["permissions_reset"] = true; SaveAppSettings(); }   // 탭 여러 개가 함께 열려도 한 번만 저장
             }
-            ApplyTracking(c.Profile);
+            ApplyProfile(c.Profile);
             // 원격 데스크톱의 클립보드는 묻지 않고 허용
             await c.Profile.SetPermissionStateAsync(CoreWebView2PermissionKind.ClipboardRead, Core.RemoteDesktopOrigin, CoreWebView2PermissionState.Allow);
             c.PermissionRequested += (s, a) =>
@@ -1189,6 +1233,8 @@ namespace YDBrowser
             m.Items.Add("새로고침", null, (s, e) => { if (t.Core != null) t.Core.Reload(); });
             m.Items.Add(t.Pinned ? "탭 고정 해제" : "탭 고정", null, (s, e) => TogglePin(t)).Enabled = !t.Private;   // 시크릿 탭은 저장하지 않으므로 고정도 없다
             m.Items.Add(t.Mate != null ? "화면 분할 끝내기" : t == current ? "화면 분할 (새 탭과 나란히)" : "지금 탭과 나란히 보기", null, (s, e) => ToggleSplit(t));
+            m.Items.Add("탭 복제", null, (s, e) => NewTab(t.Url, true, true, tabs.IndexOf(t) + 1, t.Private)).Enabled = t.Url != "" && t.Url != "about:blank";
+            m.Items.Add(t.Muted ? "음소거 해제" : "탭 음소거", null, (s, e) => ToggleMute(t));
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("탭 닫기", null, (s, e) => CloseTab(tabs.IndexOf(t)));
             m.Items.Add("다른 탭 닫기", null, (s, e) => { foreach (var x in tabs.Where(x => x != t && !x.Pinned).ToList()) CloseView(x); }).Enabled = tabs.Any(x => x != t && !x.Pinned);
@@ -1196,6 +1242,13 @@ namespace YDBrowser
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add("닫은 탭 다시 열기", null, (s, e) => ReopenClosedTab()).Enabled = closedTabs.Count > 0;
             m.Show(screen);
+        }
+
+        void ToggleMute(Tab t)
+        {
+            t.Muted = !t.Muted;
+            if (t.Core != null) t.Core.IsMuted = t.Muted;
+            strip.Invalidate();
         }
 
         void SwitchTab(int step)
@@ -1288,8 +1341,9 @@ namespace YDBrowser
             }
         }
 
-        void ApplyTracking(CoreWebView2Profile p)
+        void ApplyProfile(CoreWebView2Profile p)
         {
+            p.PreferredColorScheme = (CoreWebView2PreferredColorScheme)Enum.Parse(typeof(CoreWebView2PreferredColorScheme), S("theme"), true);
             p.PreferredTrackingPreventionLevel = (CoreWebView2TrackingPreventionLevel)Enum.Parse(typeof(CoreWebView2TrackingPreventionLevel), S("tracking_prevention"), true);
         }
 
@@ -1401,7 +1455,7 @@ namespace YDBrowser
         {
             bool marked = IsBookmarked(url);
             omni.Star.Text = marked ? "★" : "☆";
-            omni.Star.Fore = marked ? Ui.Blue : Ui.Sub;
+            omni.Star.Fore = marked ? "#1a73e8" : "#5f6368";
             omni.Star.Tip = marked ? "북마크 삭제 (Ctrl+D)" : "이 페이지를 북마크 (Ctrl+D)";
             omni.Star.Invalidate();
         }
@@ -1688,14 +1742,156 @@ namespace YDBrowser
 
         void AddImported(List<Dictionary<string, object>> found)
         {
+            MessageBox.Show(this, found.Count == 0 ? "이 파일에서 북마크를 찾지 못했습니다.\n다른 브라우저의 북마크 관리자에서 '북마크 내보내기'로 만든 HTML 파일을 골라 주세요." : MergeBookmarks(found), "북마크 가져오기");
+        }
+
+        // 없는 주소만 더하고, 사용자에게 보여 줄 결과를 돌려준다
+        string MergeBookmarks(List<Dictionary<string, object>> found)
+        {
             var have = new HashSet<string>(bookmarks.Select(b => (string)b["url"]));
             var fresh = found.Where(b => have.Add((string)b["url"])).ToList();
             bookmarks.AddRange(fresh);
             bool saved = fresh.Count == 0 || SaveData();
             BookmarksChanged();
-            MessageBox.Show(this, found.Count == 0 ? "이 파일에서 북마크를 찾지 못했습니다.\n다른 브라우저의 북마크 관리자에서 '북마크 내보내기'로 만든 HTML 파일을 골라 주세요."
-                : "북마크 " + fresh.Count + "개를 가져왔습니다." + (found.Count > fresh.Count ? "\n이미 있는 주소 " + (found.Count - fresh.Count) + "개는 건너뛰었습니다." : "") + (saved ? "" : "\n" + NotSaved.Trim()),
-                "북마크 가져오기");
+            return "북마크 " + fresh.Count + "개를 가져왔습니다." + (found.Count > fresh.Count ? "\n이미 있는 주소 " + (found.Count - fresh.Count) + "개는 건너뛰었습니다." : "") + (saved ? "" : "\n" + NotSaved.Trim());
+        }
+
+        // ---------- 백업 ----------
+        // 저장 파일은 이 Windows 계정에서만 열리므로(DPAPI), PC 를 바꿀 때는 비밀번호로 잠근 파일로 옮긴다
+        const string BackupFilter = "YD Browser 백업|*.ydbackup";
+
+        void MakeBackup()
+        {
+            if (dataLocked || settingsLocked)
+            {
+                MessageBox.Show(this, "이번에는 저장 파일을 읽지 못한 채 시작해서 북마크나 설정이 빠진 백업이 됩니다.\n프로그램을 다시 시작한 뒤 백업하세요.", "백업 만들기", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string password = AskPassword("백업 만들기", true);
+            if (password == null) return;
+            string path;
+            using (var d = new SaveFileDialog { Title = "백업 파일을 저장할 곳", Filter = BackupFilter, FileName = "YD_Browser_백업_" + DateTime.Now.ToString("yyyy-MM-dd") + ".ydbackup" })
+            {
+                if (d.ShowDialog(this) != DialogResult.OK || locked) return;   // 이 창은 잠글 때 닫지 못한다
+                path = d.FileName;
+            }
+            string error = SaveBackup(path, password);
+            if (error == null) AddLog("백업 파일 만듦");
+            MessageBox.Show(this, error != null ? "백업 파일을 저장하지 못했습니다.\n\n" + error
+                : "백업했습니다. (북마크 " + bookmarks.Count + "개와 설정)\n\n" + path + "\n\n새 PC의 YD Browser에서 ⋮ 메뉴 → '백업 불러오기…'로 여세요. 비밀번호를 잊으면 열 수 없습니다.",
+                "백업 만들기", MessageBoxButtons.OK, error != null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        }
+
+        // 성공하면 null, 아니면 이유
+        string SaveBackup(string path, string password)
+        {
+            Cursor.Current = Cursors.WaitCursor;   // 비밀번호로 열쇠를 만드는 데 1초 안팎 걸린다
+            byte[] file = Core.SealBackup(new Dictionary<string, object>
+            {
+                { "made", Core.Now() }, { "bookmarks", bookmarks }, { "settings", Settings.Where(kv => !Core.NotInBackup.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value) },
+            }, password);
+            try
+            {
+                File.WriteAllBytes(path + ".tmp", file);   // 다 쓴 뒤에 바꿔야 USB 가 꽉 차도 예전 백업이 남는다
+                File.Delete(path);
+                File.Move(path + ".tmp", path);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                if (!(ex is IOException || ex is UnauthorizedAccessException)) throw;
+                return ex.Message;
+            }
+        }
+
+        void RestoreBackup()
+        {
+            byte[] file;
+            using (var d = new OpenFileDialog { Title = "백업 파일 고르기", Filter = BackupFilter })
+            {
+                if (d.ShowDialog(this) != DialogResult.OK || locked) return;
+                try { file = new FileInfo(d.FileName).Length > 50000000 ? new byte[0] : File.ReadAllBytes(d.FileName); }
+                catch (Exception ex)
+                {
+                    if (!(ex is IOException || ex is UnauthorizedAccessException)) throw;
+                    MessageBox.Show(this, "파일을 읽지 못했습니다.\n\n" + ex.Message, "백업 불러오기", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            if (!Core.IsBackup(file))
+            {
+                MessageBox.Show(this, "YD Browser의 백업 파일이 아니거나 깨진 파일입니다.", "백업 불러오기", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Dictionary<string, object> data;
+            do
+            {
+                string password = AskPassword("백업 불러오기", false);
+                if (password == null) return;
+                Cursor.Current = Cursors.WaitCursor;
+                data = Core.OpenBackup(file, password);
+                if (data == null) MessageBox.Show(this, "비밀번호가 맞지 않거나 파일이 깨졌습니다.", "백업 불러오기", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (locked) return;
+            } while (data == null);
+            object made;
+            data.TryGetValue("made", out made);
+            if (MessageBox.Show(this, "이 백업을 불러올까요? (" + made + "에 만듦, 북마크 " + Items(data, "bookmarks", "url", "title").Count + "개)\n\n북마크는 지금 것에 더하고, 설정은 백업할 때의 값으로 바꿉니다.\n화면 잠금 PIN은 바꾸지 않습니다.",
+                "백업 불러오기", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            MessageBox.Show(this, ApplyBackup(data), "백업 불러오기");
+        }
+
+        string ApplyBackup(Dictionary<string, object> data)
+        {
+            string result = MergeBookmarks(Items(data, "bookmarks", "url", "title").Where(b => Core.HasScheme((string)b["url"])).ToList());
+            object s;
+            if (data.TryGetValue("settings", out s) && s is Dictionary<string, object>)
+            {
+                var mine = Core.NotInBackup.ToDictionary(k => k, k => Settings[k]);
+                Core.MergeSettings(Settings, (Dictionary<string, object>)s);
+                foreach (var kv in mine) Settings[kv.Key] = kv.Value;
+                result += "\n설정을 바꿨습니다." + (SaveAppSettings() ? "" : NotSaved);
+                SettingsChanged();
+            }
+            AddLog("백업 불러옴");
+            return result;
+        }
+
+        // 백업 비밀번호를 묻는다. 취소하면 null
+        string AskPassword(string title, bool create)
+        {
+            using (var d = new Dialog(title) { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(Ui.S(10)) })
+            {
+                var g = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Dock = DockStyle.Fill };
+                Func<string, TextBox> row = label =>
+                {
+                    var box = new TextBox { UseSystemPasswordChar = true, Width = Ui.S(240), AccessibleName = label };
+                    g.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Right });
+                    g.Controls.Add(box);
+                    return box;
+                };
+                Action<Control> wide = c => { g.Controls.Add(c); g.SetColumnSpan(c, 2); };
+                var pass = row("백업 비밀번호");
+                var again = create ? row("한 번 더") : null;
+                wide(new Label { AutoSize = true, MaximumSize = new Size(Ui.S(360), 0), ForeColor = Ui.Sub, Margin = new Padding(Ui.S(3), Ui.S(8), Ui.S(3), Ui.S(4)),
+                    Text = create ? "북마크와 설정을 이 비밀번호로 잠근 파일 하나로 저장합니다. " + Core.BackupPasswordMin + "자 이상으로 정하세요. 잊으면 백업을 열 수 없습니다.\n\n로그인 상태, 저장한 비밀번호, 방문 기록, 열린 탭, 화면 잠금 PIN은 넣지 않습니다."
+                        : "백업을 만들 때 정한 비밀번호를 입력하세요." });
+                var ok = new Button { Text = "확인", AutoSize = true };
+                var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
+                ok.Click += (s, e) =>
+                {
+                    string wrong = !create ? null : pass.Text.Length < Core.BackupPasswordMin ? "비밀번호는 " + Core.BackupPasswordMin + "자 이상이어야 합니다." : pass.Text != again.Text ? "비밀번호 두 개가 서로 다릅니다." : null;
+                    if (wrong != null) MessageBox.Show(d, wrong, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    else d.DialogResult = DialogResult.OK;
+                };
+                var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill };
+                buttons.Controls.Add(cancel);
+                buttons.Controls.Add(ok);
+                wide(buttons);
+                d.Controls.Add(g);
+                d.AcceptButton = ok;
+                d.CancelButton = cancel;
+                return d.ShowDialog(this) == DialogResult.OK ? pass.Text : null;
+            }
         }
 
         void BookmarksChanged()
@@ -1845,11 +2041,68 @@ namespace YDBrowser
                 foreach (var kv in d.Values()) Settings[kv.Key] = kv.Value;
                 SaveAppSettings();
                 AddLog("설정 변경됨");
-                foreach (var t in tabs) if (t.Core != null) ApplyTracking(t.Core.Profile);
-                CheckCaptureTools();
-                inactiveCover = B("blur_on_inactive") && !Native.OurWindowInFront();
-                UpdateCover();
+                SettingsChanged();
             }
+        }
+
+        // 바뀐 설정을 지금 화면에 적용한다
+        void SettingsChanged()
+        {
+            ApplyTheme();
+            foreach (var t in tabs) if (t.Core != null) ApplyProfile(t.Core.Profile);
+            bmBarItem.Checked = B("show_bookmark_bar");
+            RefreshBookmarkBar();
+            CheckCaptureTools();
+            inactiveCover = B("blur_on_inactive") && !Native.OurWindowInFront();
+            UpdateCover();
+        }
+
+        // ---------- 광고 차단 ----------
+        IEnumerable<string> AdAllow(Tab t)
+        {
+            var saved = ((object[])Settings["adblock_allow"]).OfType<string>();
+            return t.Private ? saved.Concat(adAllowPrivate) : saved;
+        }
+
+        void BlockAds(Tab t, CoreWebView2 c, CoreWebView2Environment e)
+        {
+            // 광고 서버로 가는 요청만 여기로 온다 (모든 요청을 받으면 페이지가 느려진다). 주소의 다른 자리에 이름이 있어도 걸리므로 IsAd 로 다시 본다
+            foreach (string d in Core.AdHosts) c.AddWebResourceRequestedFilter("*" + d + "/*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.Document);
+            c.WebResourceRequested += (s, a) =>
+            {
+                if (!B("adblock") || !Core.IsAd(t.Url, a.Request.Uri, AdAllow(t))) return;
+                if (a.ResourceContext == CoreWebView2WebResourceContext.Document && !t.AdFrames.Contains(a.Request.Uri)) return;   // 광고를 눌러 이동하는 것은 막지 않는다
+                a.Response = e.CreateWebResourceResponse(null, 403, "Blocked", "");
+            };
+            c.FrameNavigationStarting += (s, a) =>
+            {
+                if (!B("adblock") || !Core.IsAd(t.Url, a.Uri, AdAllow(t))) return;
+                t.AdFrames.Add(a.Uri.Split('#')[0]);   // 이동을 취소해도 요청은 나가므로 위에서 막는다 (그 주소에는 # 뒤가 없다)
+                a.Cancel = true;
+            };
+        }
+
+        // ⋮ 메뉴: 지금 사이트에서 광고 차단을 끄거나 다시 켠다
+        void ToggleAds()
+        {
+            if (current == null) return;
+            string host = Core.HostOf(current.Url);
+            if (host == "") return;
+            bool off = !Core.HostIn(current.Url, AdAllow(current));
+            if (!off)
+            {
+                adAllowPrivate.RemoveWhere(d => Core.IsUnder(host, d));
+                Settings["adblock_allow"] = ((object[])Settings["adblock_allow"]).Where(d => !Core.IsUnder(host, d as string ?? "")).ToArray();
+            }
+            else
+            {
+                if (host.StartsWith("www.")) host = host.Substring(4);   // 같은 사이트의 다른 주소(m. 등)에도
+                if (current.Private) adAllowPrivate.Add(host);
+                else Settings["adblock_allow"] = ((object[])Settings["adblock_allow"]).Concat(new object[] { host }).ToArray();
+            }
+            SaveAppSettings();
+            ShowMessage(off ? "이 사이트에서는 광고를 막지 않습니다." : "이 사이트의 광고를 다시 막습니다.", 3000);
+            ReloadPage();
         }
 
         public void OpenDataFolder() { Process.Start("explorer.exe", "\"" + App.BaseDir + "\""); }
@@ -1948,6 +2201,7 @@ namespace YDBrowser
         protected override void WndProc(ref Message m)
         {
             base.WndProc(ref m);
+            if (m.Msg == 0x1A && Settings != null && S("theme") == "auto" && Native.WindowsDark() != Ui.Dark) ApplyTheme();   // WM_SETTINGCHANGE: Windows 의 앱 모드를 바꿈
             if (m.Msg == 0x1C)   // WM_ACTIVATEAPP: 이 프로그램의 창 전체가 활성/비활성으로 바뀜
             {
                 inactiveCover = Settings != null && B("blur_on_inactive") && m.WParam == IntPtr.Zero;
@@ -2473,15 +2727,14 @@ namespace YDBrowser
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
             Height = Math.Max(2, Ui.S(2));
-            BackColor = Ui.Line;
         }
 
         public int Value { get { return value; } set { this.value = value; Invalidate(); } }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.Clear(value > 0 ? BackColor : Color.White);
-            if (value > 0) using (var b = new SolidBrush(Ui.Blue)) e.Graphics.FillRectangle(b, 0, 0, Width * value / 100, Height);
+            e.Graphics.Clear(value > 0 ? BackColor : Ui.T("#ffffff"));
+            if (value > 0) using (var b = new SolidBrush(Ui.T("#1a73e8"))) e.Graphics.FillRectangle(b, 0, 0, Width * value / 100, Height);
         }
     }
 
@@ -2535,9 +2788,9 @@ namespace YDBrowser
     class SettingsDialog : Dialog
     {
         readonly TextBox home, words;
-        readonly ComboBox engine, startMode, capture, tracking, lockTime, sleep;
+        readonly ComboBox engine, startMode, capture, tracking, lockTime, sleep, theme;
         readonly CheckedListBox allow;
-        readonly CheckBox saveHistory, allowDownloads, blur, checkUpdates, pasteWarning;
+        readonly CheckBox saveHistory, allowDownloads, blur, checkUpdates, pasteWarning, adblock;
 
         static ComboBox Combo(Dictionary<string, string> items, string value)
         {
@@ -2580,6 +2833,8 @@ namespace YDBrowser
             row("다운로드", allowDownloads);
             sleep = Combo(Core.SleepTimes, (string)s["tab_sleep_minutes"]);
             row("안 쓰는 탭 재우기", sleep);
+            theme = Combo(Core.Themes, (string)s["theme"]);
+            row("화면 색", theme);
             checkUpdates = new CheckBox { Text = "하루 한 번 새 버전 확인 (GitHub에 접속)", AutoSize = true, Checked = (bool)s["check_updates"] };
             row("업데이트", checkUpdates);
             var upd = new Button { Text = "지금 새 버전 확인", AutoSize = true };
@@ -2605,6 +2860,8 @@ namespace YDBrowser
             tracking = Combo(Core.TrackingLevels, (string)s["tracking_prevention"]);
             tracking.Width = Ui.S(280);
             row("추적 방지", tracking);
+            adblock = new CheckBox { Text = "광고 서버에 접속하지 않기 (사이트별 예외는 ⋮ 메뉴)", AutoSize = true, Checked = (bool)s["adblock"] };
+            row("광고 차단", adblock);
             pasteWarning = new CheckBox { Text = "주민등록번호·카드번호·지정 단어가 있으면 묻기", AutoSize = true, Checked = (bool)s["paste_warning"] };
             row("AI 사이트에 붙여넣기", pasteWarning);
             words = new TextBox { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, Width = Ui.S(280), Height = Ui.S(60),
@@ -2643,7 +2900,7 @@ namespace YDBrowser
                 { "capture_tool_action", Key(Core.CaptureActions, capture) }, { "blur_on_inactive", blur.Checked },
                 { "check_updates", checkUpdates.Checked }, { "capture_tool_allow", allow.CheckedItems.Cast<object>().ToArray() },
                 { "lock_minutes", Key(Core.LockTimes, lockTime) }, { "tracking_prevention", Key(Core.TrackingLevels, tracking) },
-                { "tab_sleep_minutes", Key(Core.SleepTimes, sleep) },
+                { "tab_sleep_minutes", Key(Core.SleepTimes, sleep) }, { "theme", Key(Core.Themes, theme) }, { "adblock", adblock.Checked },
                 { "paste_warning", pasteWarning.Checked }, { "paste_words", words.Lines.Select(x => x.Trim()).Where(x => x != "").Distinct().ToArray<object>() },
             };
         }

@@ -18,8 +18,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.6.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.6.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.7.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.7.0.0")]
 
 namespace YDBrowser
 {
@@ -143,7 +143,7 @@ namespace YDBrowser
             var tests = new Dictionary<string, Action>
             {
                 { "주소창 입력 해석", Resolve }, { "버전·연결 표시", VersionsAndIcon }, { "암호화 저장", Store }, { "잠긴 파일", LockedFiles },
-                { "설정 검사", SettingsCheck }, { "잠금 PIN", Pin }, { "AI 붙여넣기 검사", Paste }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan }, { "북마크 가져오기", Bookmarks },
+                { "설정 검사", SettingsCheck }, { "잠금 PIN", Pin }, { "AI 붙여넣기 검사", Paste }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan }, { "북마크 가져오기", Bookmarks }, { "백업", Backup }, { "광고 차단", Ads },
                 { "웹 엔진", Engine }, { "화면·단축키", Window },
             };
             foreach (var t in tests)
@@ -181,7 +181,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.6", "버전 표기 " + App.Version);
+            Check(App.Version == "2.7", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -263,7 +263,8 @@ namespace YDBrowser
             string h = Core.HashPin("1234");
             Check(Core.CheckPin(h, "1234") && !Core.CheckPin(h, "1235") && !Core.CheckPin(h, ""), "PIN 맞고 틀림");
             Check(!Core.HashPin("비밀번호").Contains("비밀번호") && Core.HashPin("1234") != h, "원문을 저장하지 않음, 같은 PIN 도 값이 다름");
-            Check(!Core.CheckPin("", "") && !Core.CheckPin("x", "x") && !Core.CheckPin("1:!!:!!", "1") && !Core.CheckPin("0:AAAAAAAAAAA=:AA==", "1"), "깨진 값은 열리지 않음");
+            Check(Core.CheckPin("1000:AAECAwQFBgcICQoLDA0ODw==:" + Convert.ToBase64String(new Rfc2898DeriveBytes("핀1234", Enumerable.Range(0, 16).Select(i => (byte)i).ToArray(), 1000, HashAlgorithmName.SHA256).GetBytes(32)), "핀1234"), "v2.6 까지 정한 PIN 도 맞음");
+            Check(!Core.CheckPin("-5:AAAAAAAAAAA=:AA==", "1") && !Core.CheckPin("", "") && !Core.CheckPin("x", "x") && !Core.CheckPin("1:!!:!!", "1") && !Core.CheckPin("0:AAAAAAAAAAA=:AA==", "1"), "깨진 값은 열리지 않음");
             string d = TempDir();
             File.WriteAllText(Path.Combine(d, "settings.json"), "{broken");
             Check((bool)Core.LoadSettings(Path.Combine(d, "settings.json"))["permissions_reset"] && (bool)Core.LoadSettings(Path.Combine(d, "none.json"))["permissions_reset"], "설정을 못 읽었을 때 사이트 권한을 지우지 않음");
@@ -390,6 +391,40 @@ namespace YDBrowser
             Check(Core.ParseBookmarks("").Count == 0 && Core.ParseBookmarks("<html><body><a href='x'>그냥 웹 문서</a></DL></DL>").Count == 0, "북마크 파일이 아닌 것");
             Check(Core.ParseBookmarks("<A " + new string('"', 200001) + new string('<', 200000)).Count == 0, "깨진 파일에서 멈추지 않음");
             Check(Core.HasWords("2027-01-01  네이버 지도  https://map.naver.com", "지도 NAVER") && !Core.HasWords("네이버 지도", "지도 구글") && Core.HasWords("x", " "), "목록에서 찾기");
+        }
+
+        static void Backup()
+        {
+            var data = new Dictionary<string, object> { { "bookmarks", new[] { Core.Bookmark("한글", "https://secret.example.com/", "일") } } };
+            byte[] file = Core.SealBackup(data, "비밀번호12345");
+            Check(Core.IsBackup(file) && !Encoding.UTF8.GetString(file).Contains("secret.example.com"), "백업에 주소가 보이지 않음");
+            var back = Core.OpenBackup(file, "비밀번호12345");
+            Check(back != null && Core.Js.Serialize(back) == Core.Js.Serialize(data), "비밀번호로 다시 열기");
+            Check(Core.OpenBackup(file, "비밀번호12346") == null, "비밀번호가 다르면 열리지 않음");
+            bool refused = true;
+            foreach (int at in new[] { 6, 22, 40, file.Length - 1 })   // 소금, IV, 내용, 검사 값
+            {
+                var bad = (byte[])file.Clone();
+                bad[at] ^= 1;
+                refused &= Core.OpenBackup(bad, "비밀번호12345") == null;
+            }
+            Check(refused && !Core.IsBackup(new byte[0]) && !Core.IsBackup(Encoding.ASCII.GetBytes("YDBK1")) && !Core.IsBackup(new byte[200]), "바뀌거나 깨진 파일은 열리지 않음");
+            var s = Core.DefaultSettings();
+            Check(Core.NotInBackup.All(s.ContainsKey), "백업에서 빼는 설정 이름");
+            Core.MergeSettings(s, new Dictionary<string, object> { { "theme", "pink" }, { "downloads", false }, { "save_history", "no" }, { "unknown", 1 } });
+            Check((string)s["theme"] == "auto" && !(bool)s["downloads"] && (bool)s["save_history"] && !s.ContainsKey("unknown"), "백업 설정의 잘못된 값은 쓰지 않음");
+        }
+
+        static void Ads()
+        {
+            var none = new string[0];
+            Check(Core.IsAd("https://news.com/a", "https://x.doubleclick.net/i?u=1", none) && Core.IsAd("https://news.com/", "https://AD.daum.net/", none), "광고 서버");
+            Check(!Core.IsAd("https://news.com/", "https://notdoubleclick.net/", none) && !Core.IsAd("https://news.com/", "https://cdn.com/?u=https://x.doubleclick.net/", none) && !Core.IsAd("", "", none), "광고 서버가 아닌 것");
+            Check(!Core.IsAd("https://www.news.com/", "https://x.doubleclick.net/", new[] { "news.com" }) && Core.IsAd("https://badnews.com/", "https://x.doubleclick.net/", new[] { "news.com" }), "사이트 예외");
+            Check(!Core.IsAd("https://www.criteo.com/", "https://static.criteo.net/a.js", none), "광고 회사 사이트는 그대로");
+            Check(Core.AdHosts.Distinct().Count() == Core.AdHosts.Length && Core.AdHosts.All(h => h.Contains(".") && h == h.Trim().ToLowerInvariant())
+                && new[] { "https://accounts.google.com/", "https://remotedesktop.google.com/", "https://www.gstatic.com/", "https://apis.google.com/", "https://www.naver.com/", "https://www.daum.net/", "https://www.kakao.com/",
+                    "https://www.coupang.com/", "https://www.youtube.com/", "https://github.com/" }.All(u => !Core.HostIn(u, Core.AdHosts)), "목록에 일반 사이트가 없음");
         }
 
         static void Rotate()

@@ -16,6 +16,21 @@ namespace YDBrowser
         public static readonly Font Font = new Font("Malgun Gothic", 9f);
         public static readonly Color Text = Hex("#202124"), Sub = Hex("#5f6368"), Blue = Hex("#1a73e8"), Line = Hex("#dadce0");
 
+        public static bool Dark;   // 어두운 화면 (MainForm.ApplyTheme 이 정한다)
+        static readonly Dictionary<string, string> DarkOf = new Dictionary<string, string>
+        {
+            { "#ffffff", "#35363a" }, { "#202124", "#e8eaed" }, { "#5f6368", "#bdc1c6" }, { "#dadce0", "#5f6368" }, { "#dee1e6", "#202124" }, { "#eceff3", "#2b2c30" },
+            { "#cfd2d7", "#5f6368" }, { "#e8eaed", "#4a4b50" }, { "#f1f3f4", "#202124" }, { "#c4c7cc", "#6b6f74" }, { "#3c4043", "#e8eaed" }, { "#9aa0a6", "#80868b" },
+            { "#2c3e50", "#bdc1c6" }, { "#1a73e8", "#8ab4f8" },
+        };
+
+        // 밝은 화면의 색을 받아 지금 화면에 맞는 색을 준다. 대화 상자와 메뉴는 늘 밝으므로 쓰지 않는다
+        public static Color T(string light)
+        {
+            string dark;
+            return Hex(Dark && DarkOf.TryGetValue(light, out dark) ? dark : light);
+        }
+
         static float GetScale()
         {
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96f;
@@ -59,7 +74,7 @@ namespace YDBrowser
     {
         bool hover, down;
         public bool Round = true;
-        public Color Fore = Ui.Sub;
+        public string Fore = "#5f6368";   // 밝은 화면의 색
         readonly ToolTip tip = Ui.NewTip();
 
         public IconButton(string text, string tooltip, int size, float fontPt)
@@ -90,12 +105,12 @@ namespace YDBrowser
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var r = new Rectangle(0, 0, Width - 1, Height - 1);
             if (Enabled && (hover || down))
-                using (var b = new SolidBrush(Ui.Hex(down ? "#dadce0" : "#e8eaed")))
+                using (var b = new SolidBrush(Ui.T(down ? "#dadce0" : "#e8eaed")))
                 {
                     if (Round) g.FillEllipse(b, r);
                     else using (var p = Ui.Round(r, Ui.S(4))) g.FillPath(b, p);
                 }
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? Fore : Ui.Hex("#c4c7cc"),
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, Ui.T(Enabled ? Fore : "#c4c7cc"),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         }
     }
@@ -119,7 +134,6 @@ namespace YDBrowser
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             SetStyle(ControlStyles.Selectable, false);
             Height = Ui.S(40);
-            BackColor = Ui.Hex("#dee1e6");
             Font = Ui.Font;
         }
 
@@ -157,14 +171,14 @@ namespace YDBrowser
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(BackColor);
+            g.Clear(Ui.T("#dee1e6"));
             for (int i = 0; i < Tabs.Count; i++)
             {
                 var r = TabRect(i);
                 var t = Tabs[i];
                 bool dark = t.Private, shown = i == Current || (t.Mate != null && Tabs.IndexOf(t.Mate) == Current);   // 시크릿 탭은 어두운 색, 화면 분할의 옆 탭도 지금 탭처럼
                 if (shown || i == hover || dark)
-                    using (var b = new SolidBrush(dark ? Ui.Hex(shown ? "#3c4043" : i == hover ? "#6b6f74" : "#80868b") : shown ? Color.White : Ui.Hex("#eceff3")))
+                    using (var b = new SolidBrush(!dark ? Ui.T(shown ? "#ffffff" : "#eceff3") : Ui.Dark ? Ui.Hex(shown ? "#6a4fa3" : i == hover ? "#5a4a80" : "#4a3f66") : Ui.Hex(shown ? "#3c4043" : i == hover ? "#6b6f74" : "#80868b")))
                     using (var p = Ui.Round(r, Ui.S(9), true)) g.FillPath(b, p);
                 int x = r.X + Ui.S(10);
                 if (t.Icon != null && (t.Pinned || r.Width >= Ui.S(60)))
@@ -176,21 +190,21 @@ namespace YDBrowser
                     x += s + Ui.S(6);
                 }
                 int right = ShowClose(i) ? CloseRect(i).Left - Ui.S(2) : r.Right - Ui.S(6);
-                if (!t.Pinned || t.Icon == null) TextRenderer.DrawText(g, t.Title, Font, new Rectangle(x, r.Top, Math.Max(0, right - x), r.Height),
-                    dark ? Color.White : i == Current ? Ui.Text : t.Asleep ? Ui.Hex("#9aa0a6") : Ui.Sub, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                if (!t.Pinned || t.Icon == null) TextRenderer.DrawText(g, (t.Muted ? "🔇 " : "") + t.Title, Font, new Rectangle(x, r.Top, Math.Max(0, right - x), r.Height),
+                    dark ? Color.White : Ui.T(i == Current ? "#202124" : t.Asleep ? "#9aa0a6" : "#5f6368"), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
                 if (ShowClose(i))
                 {
                     var c = CloseRect(i);
                     if (i == hover && hoverClose)
-                        using (var b = new SolidBrush(Ui.Hex("#cfd2d7"))) g.FillEllipse(b, c);
+                        using (var b = new SolidBrush(Ui.T("#cfd2d7"))) g.FillEllipse(b, c);
                     using (var f = new Font("Segoe UI Symbol", 7f))
-                        TextRenderer.DrawText(g, "✕", f, c, dark && !(i == hover && hoverClose) ? Color.White : Ui.Sub, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                        TextRenderer.DrawText(g, "✕", f, c, dark && !(i == hover && hoverClose) ? Color.White : Ui.T("#5f6368"), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 }
             }
             var n = NewRect();
-            if (hoverNew) using (var b = new SolidBrush(Ui.Hex("#cfd2d7"))) g.FillEllipse(b, n);
+            if (hoverNew) using (var b = new SolidBrush(Ui.T("#cfd2d7"))) g.FillEllipse(b, n);
             using (var f = new Font("Segoe UI", 13f))
-                TextRenderer.DrawText(g, "+", f, n, Ui.Sub, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                TextRenderer.DrawText(g, "+", f, n, Ui.T("#5f6368"), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -208,7 +222,7 @@ namespace YDBrowser
                 hover = h; hoverClose = hc; hoverNew = hn;
                 Invalidate();
             }
-            string t = h >= 0 ? (hc ? "탭 닫기 (Ctrl+W)" : Tabs[h].Title + (Tabs[h].Private ? " (시크릿)" : "") + (Tabs[h].Asleep ? " (재움)" : "")) : hn ? "새 탭 (Ctrl+T)" : "";
+            string t = h >= 0 ? (hc ? "탭 닫기 (Ctrl+W)" : Tabs[h].Title + (Tabs[h].Private ? " (시크릿)" : "") + (Tabs[h].Muted ? " (음소거)" : "") + (Tabs[h].Asleep ? " (재움)" : "")) : hn ? "새 탭 (Ctrl+T)" : "";
             if (t != tipText) { tipText = t; tip.SetToolTip(this, t); }
             base.OnMouseMove(e);
         }
@@ -270,9 +284,8 @@ namespace YDBrowser
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             Height = Ui.S(38);
-            BackColor = Color.White;
             Sec = new Label { AutoSize = true, Font = new Font("Segoe UI Emoji", 10f), BackColor = Color.Transparent };
-            Box = new TextBox { BorderStyle = BorderStyle.None, Font = new Font("Malgun Gothic", 10.5f), ForeColor = Ui.Text };
+            Box = new TextBox { BorderStyle = BorderStyle.None, Font = new Font("Malgun Gothic", 10.5f) };
             Star = new IconButton("☆", "이 페이지를 북마크 (Ctrl+D)", 28, 12f);
             Controls.AddRange(new Control[] { Sec, Box, Star });
             Box.GotFocus += (s, e) => { focused = true; Restyle(); };
@@ -287,9 +300,11 @@ namespace YDBrowser
             PerformLayout();
         }
 
-        void Restyle()
+        public void Restyle()
         {
-            Box.BackColor = focused ? Color.White : Ui.Hex("#f1f3f4");
+            BackColor = Ui.T("#ffffff");
+            Box.BackColor = Ui.T(focused ? "#ffffff" : "#f1f3f4");
+            Box.ForeColor = Sec.ForeColor = Ui.T("#202124");
             Invalidate();
         }
 
@@ -308,12 +323,12 @@ namespace YDBrowser
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Parent != null ? Parent.BackColor : Color.White);
+            g.Clear(BackColor);
             var r = new Rectangle(1, 1, Width - 3, Height - 3);
             using (var p = Ui.Round(r, r.Height / 2))
             {
-                using (var b = new SolidBrush(focused ? Color.White : Ui.Hex("#f1f3f4"))) g.FillPath(b, p);
-                if (focused) using (var pen = new Pen(Ui.Blue, Ui.S(2))) g.DrawPath(pen, p);
+                using (var b = new SolidBrush(Box.BackColor)) g.FillPath(b, p);
+                if (focused) using (var pen = new Pen(Ui.T("#1a73e8"), Ui.S(2))) g.DrawPath(pen, p);
             }
         }
 

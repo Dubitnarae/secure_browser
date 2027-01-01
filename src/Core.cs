@@ -54,6 +54,11 @@ namespace YDBrowser
             { "0", "자동으로 잠그지 않음" }, { "1", "1분" }, { "5", "5분" }, { "10", "10분" }, { "30", "30분" },
         };
 
+        public static readonly Dictionary<string, string> Themes = new Dictionary<string, string>
+        {
+            { "auto", "Windows 설정 따름" }, { "light", "밝게" }, { "dark", "어둡게" },
+        };
+
         public static readonly Dictionary<string, string> SleepTimes = new Dictionary<string, string>
         {
             { "0", "재우지 않음" }, { "30", "30분" }, { "60", "1시간" }, { "120", "2시간" },
@@ -70,6 +75,7 @@ namespace YDBrowser
                 { "last_update_check", "" }, { "capture_tool_allow", new object[0] },   // 감지해도 알리지 않을 프로그램 이름들
                 { "tracking_prevention", "balanced" }, { "lock_pin", "" }, { "lock_minutes", "5" },   // lock_pin: HashPin 결과, 빈 글자면 잠금 안 씀
                 { "paste_warning", true }, { "paste_words", new object[0] }, { "tab_sleep_minutes", "60" },
+                { "theme", "auto" }, { "adblock", true }, { "adblock_allow", new object[0] },   // adblock_allow: 광고를 막지 않을 사이트들
             };
         }
 
@@ -83,12 +89,7 @@ namespace YDBrowser
             {
                 var data = Js.DeserializeObject(Retry(() => File.ReadAllText(path, Encoding.UTF8))) as Dictionary<string, object>;
                 read = data != null;
-                if (read)
-                    foreach (var key in s.Keys.ToList())
-                    {
-                        object v;
-                        if (data.TryGetValue(key, out v) && v != null && v.GetType() == s[key].GetType()) s[key] = v;
-                    }
+                if (read) MergeSettings(s, data);
             }
             catch (Exception e)
             {
@@ -97,13 +98,24 @@ namespace YDBrowser
             }
             // 파일이 없거나 못 읽어 처음 값이 됐을 뿐이면 v2.2 용 권한 정리(InitTab)를 다시 돌리지 않는다 (직접 '차단'한 사이트까지 지워진다)
             if (!read) s["permissions_reset"] = true;
+            return s;
+        }
+
+        // data 의 값으로 설정을 바꾼다. 모르는 이름과 종류가 다른 값은 무시하고, 고를 수 없는 값은 처음 값으로
+        public static void MergeSettings(Dictionary<string, object> s, Dictionary<string, object> data)
+        {
+            foreach (var key in s.Keys.ToList())
+            {
+                object v;
+                if (data.TryGetValue(key, out v) && v != null && v.GetType() == s[key].GetType()) s[key] = v;
+            }
             if (!SearchEngines.ContainsKey((string)s["search_engine"])) s["search_engine"] = "google";
             if (!CaptureActions.ContainsKey((string)s["capture_tool_action"])) s["capture_tool_action"] = "warn";
             if (!StartModes.ContainsKey((string)s["start_mode"])) s["start_mode"] = "home";
             if (!TrackingLevels.ContainsKey((string)s["tracking_prevention"])) s["tracking_prevention"] = "balanced";
             if (!LockTimes.ContainsKey((string)s["lock_minutes"])) s["lock_minutes"] = "5";
             if (!SleepTimes.ContainsKey((string)s["tab_sleep_minutes"])) s["tab_sleep_minutes"] = "60";
-            return s;
+            if (!Themes.ContainsKey((string)s["theme"])) s["theme"] = "auto";
         }
 
         // ---------------------------------------------------------------- 화면 잠금 PIN
@@ -117,9 +129,14 @@ namespace YDBrowser
             return PinRounds + ":" + Convert.ToBase64String(salt) + ":" + Convert.ToBase64String(Derive(pin, salt, PinRounds));
         }
 
+        [DllImport("bcrypt.dll")] static extern int BCryptDeriveKeyPBKDF2(IntPtr prf, byte[] password, int passwordSize, byte[] salt, int saltSize, ulong rounds, byte[] key, int keySize, int flags);
+
+        // PBKDF2-SHA256. 결과는 Rfc2898DeriveBytes 와 같고 다섯 배쯤 빠르다
         static byte[] Derive(string pin, byte[] salt, int rounds)
         {
-            using (var k = new Rfc2898DeriveBytes(pin, salt, rounds, HashAlgorithmName.SHA256)) return k.GetBytes(32);
+            byte[] text = Encoding.UTF8.GetBytes(pin), key = new byte[32];
+            if (rounds < 1 || BCryptDeriveKeyPBKDF2((IntPtr)0xB1, text, text.Length, salt, salt.Length, (ulong)rounds, key, key.Length, 0) != 0) throw new ArgumentException("PBKDF2");   // 0xB1 = BCRYPT_HMAC_SHA256_ALG_HANDLE
+            return key;
         }
 
         // 저장된 값이 깨졌으면 맞지 않은 것으로 본다 (잠긴 채로 둔다)
@@ -146,13 +163,43 @@ namespace YDBrowser
             "poe.com", "mistral.ai", "meta.ai", "genspark.ai", "manus.im", "kimi.com", "qwen.ai", "you.com", "character.ai", "wrtn.ai", "clova-x.naver.com",
         };
 
-        public static bool IsAiSite(string url)
+        public static bool IsAiSite(string url) { return HostIn(url, AiSites); }
+
+        // 주소의 호스트가 목록에 있는 것이거나 그 아래 것인지
+        public static bool HostIn(string url, IEnumerable<string> domains)
+        {
+            string host = HostOf(url);
+            return host != "" && domains.Any(d => IsUnder(host, d));
+        }
+
+        public static bool IsUnder(string host, string domain) { return host == domain || host.EndsWith("." + domain, StringComparison.Ordinal); }
+
+        // 웹 주소의 호스트 (소문자, 웹 주소가 아니면 빈 글자)
+        public static string HostOf(string url)
         {
             Uri u;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return false;
-            string host = u.Host.TrimEnd('.').ToLowerInvariant();
-            return AiSites.Any(d => host == d || host.EndsWith("." + d));
+            return HasScheme(url ?? "") && Uri.TryCreate(url, UriKind.Absolute, out u) ? u.Host.TrimEnd('.').ToLowerInvariant() : "";
         }
+
+        // ---------------------------------------------------------------- 광고 차단
+        // 광고만 보내는 서버들. 공개된 차단 목록을 베낀 것이 아니라 직접 적은 것이다 (라이선스). 광고가 아닌 일도 하는 주소는 넣지 않는다 (사이트가 깨진다)
+        // shortcut: 사이트와 같은 주소에서 오는 광고(유튜브 등)는 못 막음, 많이 쓰려면 EasyList 같은 규칙 목록이 필요하다
+        public static readonly string[] AdHosts = (
+            "doubleclick.net googlesyndication.com googleadservices.com googletagservices.com adservice.google.com adservice.google.co.kr 2mdn.net " +
+            "adnxs.com adnxs-simple.com adsrvr.org amazon-adsystem.com criteo.com criteo.net taboola.com outbrain.com outbrainimg.com pubmatic.com rubiconproject.com " +
+            "openx.net casalemedia.com indexww.com smartadserver.com sascdn.com adform.net bidswitch.net 3lift.com sharethrough.com teads.tv yieldmo.com gumgum.com media.net " +
+            "contextweb.com lijit.com sovrn.com 33across.com sonobi.com undertone.com advertising.com adtechus.com serving-sys.com flashtalking.com moatads.com " +
+            "adsafeprotected.com doubleverify.com adroll.com bidr.io mathtag.com rfihub.com zedo.com revcontent.com mgid.com adblade.com propellerads.com popads.net popcash.net " +
+            "exoclick.com exosrv.com exdynsrv.com juicyads.com trafficjunky.net adsterra.com hilltopads.net clickadu.com onclickads.net adcash.com bidvertiser.com infolinks.com " +
+            "buysellads.com buysellads.net carbonads.com carbonads.net mediavine.com adthrive.com servenobid.com springserve.com spotxchange.com spotx.tv adkernel.com adtelligent.com " +
+            "emxdgt.com improvedigital.com inmobi.com yieldlab.net stickyadstv.com tremorhub.com adition.com ad4m.at seedtag.com richaudience.com primis.tech sekindo.com vidoomy.com " +
+            "postrelease.com dianomi.com zergnet.com content.ad ads-twitter.com ads.linkedin.com ads.yahoo.com an.yandex.ru popin.cc adingo.jp microad.jp microad.net fout.jp " +
+            "genieesspv.jp gmossp-sp.jp impact-ad.jp logly.co.jp ladsp.com nend.net ad-stir.com " +
+            "ad.daum.net serv.ds.kakao.com veta.naver.com ads-partners.coupang.com dable.io mobon.net mediacategory.com realclick.co.kr realssp.co.kr adpnut.com adop.cc " +
+            "interworksmedia.co.kr cauly.co.kr targetpush.co.kr widerplanet.com nsmartad.com adplex.co.kr exelbid.com meba.kr aedi.ai acrosspf.com").Split(' ');
+
+        // page 에서 부른 url 이 막을 광고인지. 광고 회사 사이트를 직접 연 것이면 막지 않는다
+        public static bool IsAd(string page, string url, IEnumerable<string> allow) { return HostIn(url, AdHosts) && !HostIn(page, AdHosts) && !HostIn(page, allow); }
 
         // 앞뒤 사이는 하이픈·빈칸, 또는 엑셀의 옆 칸(탭)·줄바꿈
         static readonly Regex JuminRe = new Regex(@"(?<![0-9])[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?<gap>[ \u00A0]?[-\u2010-\u2015\u2212]?[ \u00A0]?|\t|\r?\n)[1-8][0-9]{6}(?![0-9])");
@@ -386,6 +433,46 @@ namespace YDBrowser
             var d = Js.DeserializeObject(text) as Dictionary<string, object>;
             if (d == null) throw new FormatException("저장 파일 형식이 아닙니다");
             return d;
+        }
+
+        // ---------------------------------------------------------------- 백업 파일 (다른 PC·계정에서도 비밀번호로 연다)
+        public const int BackupPasswordMin = 8;
+        public static readonly string[] NotInBackup = { "lock_pin", "last_update_check", "permissions_reset" };   // 이 PC 에만 맞는 설정
+        static readonly byte[] BackupMagic = Encoding.ASCII.GetBytes("YDBK1");   // 아래 형식이나 반복 횟수를 바꾸면 숫자를 올린다
+        const int BackupRounds = 600000, BackupHead = 5 + 16 + 16;
+
+        // [0] 암호화 열쇠, [1] 위조 검사 열쇠
+        static byte[][] BackupKeys(string password, byte[] salt)
+        {
+            using (var h = new HMACSHA256(Derive(password, salt, BackupRounds))) return new[] { h.ComputeHash(new byte[] { 1 }), h.ComputeHash(new byte[] { 2 }) };
+        }
+
+        // 형식: "YDBK1" + 소금(16) + IV(16) + AES-256-CBC(JSON) + 앞 전체의 HMAC-SHA256(32)
+        public static byte[] SealBackup(object data, string password)
+        {
+            byte[] raw = new UTF8Encoding(false).GetBytes(Js.Serialize(data)), salt = new byte[16];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(salt);
+            var keys = BackupKeys(password, salt);
+            using (var aes = Aes.Create())
+            using (var enc = aes.CreateEncryptor(keys[0], aes.IV))
+            using (var mac = new HMACSHA256(keys[1]))
+            {
+                byte[] body = BackupMagic.Concat(salt).Concat(aes.IV).Concat(enc.TransformFinalBlock(raw, 0, raw.Length)).ToArray();
+                return body.Concat(mac.ComputeHash(body)).ToArray();
+            }
+        }
+
+        public static bool IsBackup(byte[] file) { return file.Length >= BackupHead + 16 + 32 && file.Take(5).SequenceEqual(BackupMagic); }
+
+        // 비밀번호가 다르거나 파일이 바뀌었으면 null
+        public static Dictionary<string, object> OpenBackup(byte[] file, string password)
+        {
+            byte[] body = file.Take(file.Length - 32).ToArray();
+            var keys = BackupKeys(password, body.Skip(5).Take(16).ToArray());
+            using (var mac = new HMACSHA256(keys[1])) if (!mac.ComputeHash(body).SequenceEqual(file.Skip(body.Length))) return null;
+            using (var aes = Aes.Create())
+            using (var dec = aes.CreateDecryptor(keys[0], body.Skip(21).Take(16).ToArray()))
+                return Js.DeserializeObject(Encoding.UTF8.GetString(dec.TransformFinalBlock(body, BackupHead, body.Length - BackupHead))) as Dictionary<string, object>;
         }
 
         // ---------------------------------------------------------------- 녹화·원격 프로그램 감지
