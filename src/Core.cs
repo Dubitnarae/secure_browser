@@ -55,12 +55,13 @@ namespace YDBrowser
         }
 
         // 설정 파일(파이썬판과 같은 settings.json)을 읽는다. 종류가 맞지 않는 값은 기본값을 쓴다.
-        public static Dictionary<string, object> LoadSettings(string path)
+        // onLocked: 파일이 있는데 잠겨서 못 읽었을 때 (기본값으로 덮어쓰지 않게 알려 준다)
+        public static Dictionary<string, object> LoadSettings(string path, Action onLocked = null)
         {
             var s = DefaultSettings();
             try
             {
-                var data = Js.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
+                var data = Js.DeserializeObject(Retry(() => File.ReadAllText(path, Encoding.UTF8))) as Dictionary<string, object>;
                 if (data != null)
                     foreach (var key in s.Keys.ToList())
                     {
@@ -71,6 +72,7 @@ namespace YDBrowser
             catch (Exception e)
             {
                 if (!(e is IOException || e is ArgumentException || e is InvalidOperationException || e is UnauthorizedAccessException)) throw;
+                if (onLocked != null && IsLocked(e)) onLocked();
             }
             if (!SearchEngines.ContainsKey((string)s["search_engine"])) s["search_engine"] = "google";
             if (!CaptureActions.ContainsKey((string)s["capture_tool_action"])) s["capture_tool_action"] = "warn";
@@ -81,6 +83,23 @@ namespace YDBrowser
         public static void SaveSettings(string path, Dictionary<string, object> s)
         {
             WriteReplace(path, new UTF8Encoding(false).GetBytes(Js.Serialize(s)));
+        }
+
+        // 파일은 있는데 지금 읽을 수 없는 것인지 (백신·동기화 프로그램이 잡고 있음, 권한 없음) — 깨진 파일과 구분
+        public static bool IsLocked(Exception e)
+        {
+            return e is UnauthorizedAccessException || (e is IOException && !(e is FileNotFoundException || e is DirectoryNotFoundException));
+        }
+
+        // 잠깐 잠긴 파일은 1초까지 다시 읽어 본다
+        static T Retry<T>(Func<T> read)
+        {
+            for (int i = 0; ; i++)
+            {
+                try { return read(); }
+                catch (Exception e) { if (i >= 5 || !IsLocked(e)) throw; }
+                System.Threading.Thread.Sleep(200);
+            }
         }
 
         // 임시 파일에 쓴 뒤 교체 → 쓰는 도중 종료돼도 원본이 깨지지 않음
@@ -175,7 +194,7 @@ namespace YDBrowser
         // 암호화된 파일과 예전 평문 JSON(v1.5 이하)을 모두 읽는다. 못 읽으면 예외.
         public static Dictionary<string, object> LoadStore(string path)
         {
-            byte[] payload = File.ReadAllBytes(path);
+            byte[] payload = Retry(() => File.ReadAllBytes(path));
             if (payload.Length >= 4 && payload.Take(4).SequenceEqual(Magic))
                 payload = ProtectedData.Unprotect(payload.Skip(4).ToArray(), null, DataProtectionScope.CurrentUser);
             string text = Encoding.UTF8.GetString(payload).TrimStart((char)0xFEFF);

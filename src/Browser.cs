@@ -20,12 +20,16 @@ namespace YDBrowser
     // 탭 하나 = 웹 화면 하나
     class Tab
     {
-        public readonly WebView2 View = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.White };
+        public WebView2 View = NewView();
         public string Title = "새 탭";
         public Image Icon;
         public bool Loading;
-        public string Pending;   // 화면 준비 전에 요청된 주소
+        public string Pending;   // 화면 준비 전에 요청된 주소, 그 뒤에는 마지막 주소 (웹 엔진이 죽었을 때 다시 연다)
         public Task Ready;
+        public Tab Opener;       // 이 탭을 연 탭 (페이지가 연 창일 때)
+        public readonly List<double> Crashes = new List<double>();
+
+        public static WebView2 NewView() { return new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.White }; }
 
         public CoreWebView2 Core { get { return View.CoreWebView2; } }
 
@@ -125,6 +129,16 @@ namespace YDBrowser
         }
     }
 
+    // 메뉴는 별도 창이라 캡처 방지를 따로 적용한다 (북마크 등이 보이므로). 켜고 끈 상태를 따라가게 열 때마다
+    class ProtectedMenu : ContextMenuStrip
+    {
+        protected override void OnOpening(System.ComponentModel.CancelEventArgs e)
+        {
+            base.OnOpening(e);
+            Native.ProtectWindow(Handle);
+        }
+    }
+
     // 모든 대화 상자도 캡처 방지를 적용한다 (북마크·방문 기록 목록이 보이므로)
     class Dialog : Form
     {
@@ -148,14 +162,15 @@ namespace YDBrowser
 
     class MainForm : Form
     {
-        readonly string settingsFile = Path.Combine(App.BaseDir, "settings.json");
-        readonly string dataFile = Path.Combine(App.BaseDir, "browser_data.json");
-        readonly string logFile = Path.Combine(App.BaseDir, "security.log");
+        readonly string settingsFile, dataFile, logFile;
         public Dictionary<string, object> Settings;
         List<Dictionary<string, object>> bookmarks = new List<Dictionary<string, object>>();
         List<Dictionary<string, object>> history = new List<Dictionary<string, object>>();
         Dictionary<string, object> session = new Dictionary<string, object>();
         string startupNotice;
+        bool dataLocked, settingsLocked;   // 시작할 때 못 읽은 파일은 이번 실행 동안 덮어쓰지 않는다
+        readonly List<double> engineCrashes = new List<double>();
+        bool restarting;
         bool plainWarned, inactiveCover, findActive;
         HashSet<string> detected = new HashSet<string>();
         string captureCoverText = "";
@@ -196,8 +211,12 @@ namespace YDBrowser
         readonly Label protectBand = new Label { Dock = DockStyle.Top, Visible = false, BackColor = Ui.Hex("#d93025"), ForeColor = Color.White,
             TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand, Text = "⚠ 캡처 방지가 꺼져 있습니다. 이 화면이 캡처될 수 있습니다. (여기를 누르면 다시 켜집니다)" };
 
-        public MainForm()
+        // dir: 데이터 파일 폴더 (자체 시험에서만 다른 폴더)
+        public MainForm(string dir = null)
         {
+            settingsFile = Path.Combine(dir ?? App.BaseDir, "settings.json");
+            dataFile = Path.Combine(dir ?? App.BaseDir, "browser_data.json");
+            logFile = Path.Combine(dir ?? App.BaseDir, "security.log");
             Text = App.Name + " - 보안 모드";
             Font = Ui.Font;
             BackColor = Color.White;
@@ -205,8 +224,9 @@ namespace YDBrowser
             StartPosition = FormStartPosition.CenterScreen;
             KeyPreview = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
-            Settings = Core.LoadSettings(settingsFile);
+            Settings = Core.LoadSettings(settingsFile, () => settingsLocked = true);
             LoadData();
+            if (settingsLocked) startupNotice = (startupNotice != null ? startupNotice + "\n\n" : "") + "설정 파일이 잠겨 있어 기본 설정으로 시작합니다. 원래 설정을 지키기 위해 이번에는 설정을 저장하지 않습니다.";
             strip.Tabs = tabs;
 
             // 화면: 크롬처럼 [탭 줄] [주소 줄] [북마크바] [진행 표시] [웹 화면] [찾기 줄] [알림 줄]
@@ -288,32 +308,48 @@ namespace YDBrowser
                 object s;
                 session = d.TryGetValue("session", out s) && s is Dictionary<string, object> ? (Dictionary<string, object>)s : new Dictionary<string, object>();
             }
-            catch (Exception)
+            catch (Exception e)
             {
+                if (Core.IsLocked(e))
+                {
+                    dataLocked = true;
+                    startupNotice = "북마크·방문 기록 파일이 잠겨 있어 읽지 못했습니다. 원래 파일을 지키기 위해 이번에는 북마크와 기록을 저장하지 않습니다. 잠시 뒤 프로그램을 다시 시작하세요.";
+                    return;
+                }
                 // 깨졌거나 풀 수 없는 파일은 덮어쓰지 않고 따로 보관
                 string backup = dataFile + ".broken_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
-                try { File.Move(dataFile, backup); } catch (Exception) { }
+                try { File.Move(dataFile, backup); }
+                catch (Exception)
+                {
+                    dataLocked = true;
+                    startupNotice = "저장 파일을 읽지 못했고 따로 보관하지도 못했습니다. 원래 파일을 지키기 위해 이번에는 북마크와 기록을 저장하지 않습니다.";
+                    return;
+                }
                 startupNotice = "저장 파일을 읽지 못해 " + Path.GetFileName(backup) + " 로 보관하고 새로 시작합니다. (다른 Windows 계정·PC에서 만든 파일이면 열 수 없습니다)";
             }
         }
 
-        void SaveData()
+        // 파일에 저장했으면 true
+        public bool SaveData()
         {
+            if (dataLocked) return false;
             if (history.Count > Core.MaxHistory) history = history.Skip(history.Count - Core.MaxHistory).ToList();
             var data = new Dictionary<string, object> { { "bookmarks", bookmarks }, { "history", history }, { "session", session } };
             bool encrypted;
             try { encrypted = Core.DumpStore(dataFile, data); }
-            catch (IOException e) { AddLog("⚠️ 저장 실패: " + e.Message); return; }
-            catch (UnauthorizedAccessException e) { AddLog("⚠️ 저장 실패: " + e.Message); return; }
+            catch (IOException e) { AddLog("⚠️ 저장 실패: " + e.Message); return false; }
+            catch (UnauthorizedAccessException e) { AddLog("⚠️ 저장 실패: " + e.Message); return false; }
             if (!encrypted && !plainWarned)
             {
                 plainWarned = true;
                 AddLog("⚠️ 암호화에 실패해 평문으로 저장했습니다");
             }
+            return true;
         }
 
         void SaveAppSettings()
         {
+            if (settingsLocked) { AddLog("⚠️ 설정을 저장하지 않음 (시작할 때 설정 파일을 읽지 못함)"); return; }
             try { Core.SaveSettings(settingsFile, Settings); }
             catch (IOException e) { AddLog("⚠️ 설정 저장 실패: " + e.Message); }
             catch (UnauthorizedAccessException e) { AddLog("⚠️ 설정 저장 실패: " + e.Message); }
@@ -354,7 +390,7 @@ namespace YDBrowser
 
         ContextMenuStrip BuildMenu()
         {
-            var m = new ContextMenuStrip { Font = Ui.Font, ShowCheckMargin = true, ShowImageMargin = false };
+            var m = new ProtectedMenu { Font = Ui.Font, ShowCheckMargin = true, ShowImageMargin = false };
             Func<string, string, Action, ToolStripMenuItem> add = (text, keys, act) =>
             {
                 var item = new ToolStripMenuItem(text) { ShortcutKeyDisplayString = keys };
@@ -461,7 +497,7 @@ namespace YDBrowser
 
         void BookmarkMenu(Control btn, Dictionary<string, object> bm, Point pos)
         {
-            var m = new ContextMenuStrip { Font = Ui.Font };
+            var m = new ProtectedMenu { Font = Ui.Font };
             m.Items.Add("열기", null, (s, e) => OpenBookmark(bm, false));
             m.Items.Add("새 탭에서 열기", null, (s, e) => OpenBookmark(bm, true));
             m.Items.Add(new ToolStripSeparator());
@@ -570,6 +606,7 @@ namespace YDBrowser
                 MessageBox.Show(this, "화면 캡처 방지를 적용하지 못했습니다.\n이 상태에서는 화면이 캡처될 수 있습니다.", "보안 경고",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+            if (startupNotice != null) MessageBox.Show(this, startupNotice, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             Native.WatchKeys(() =>
             {
                 if (Native.OurWindowInFront()) BeginInvoke((Action)OnCaptureKey);
@@ -607,6 +644,8 @@ namespace YDBrowser
             var e = await env;
             await t.View.EnsureCoreWebView2Async(e);
             var c = t.Core;
+            var view = t.View;
+            c.ProcessFailed += (s, a) => { if (t.View == view) OnProcessFailed(t, a.ProcessFailedKind); };
             var st = c.Settings;
             st.AreDevToolsEnabled = false;                // 개발자 도구(F12) 막기
             st.AreBrowserAcceleratorKeysEnabled = false;  // 엔진 자체 단축키(저장·인쇄·소스 보기 등) 끄기 — 필요한 단축키는 이 창이 처리
@@ -635,7 +674,13 @@ namespace YDBrowser
                 catch (Exception) { t.Icon = null; }
                 strip.Invalidate();
             };
-            c.NewWindowRequested += OnNewWindow;
+            c.NewWindowRequested += (s, a) => OnNewWindow(t, a);
+            // 페이지가 스스로 닫는 창 (로그인 창 등). 이벤트 안에서 바로 없애지 않고 뒤로 미룬다
+            c.WindowCloseRequested += (s, a) => BeginInvoke((Action)(() =>
+            {
+                if (t == current && tabs.Contains(t.Opener)) Select(t.Opener);
+                CloseTab(tabs.IndexOf(t));
+            }));
             c.DownloadStarting += OnDownloadStarting;
             // 예전에 거부한 기록이 프로필에 남아 있으면 요청 이벤트가 다시 오지 않으므로 미리 허용해 둔다
             await c.Profile.SetPermissionStateAsync(CoreWebView2PermissionKind.ClipboardRead, Core.RemoteDesktopOrigin, CoreWebView2PermissionState.Allow);
@@ -688,27 +733,99 @@ namespace YDBrowser
             var t = new Tab();
             if (load) t.Pending = url ?? S("home_url");
             tabs.Insert(index < 0 || index > tabs.Count ? tabs.Count : index, t);
-            webHost.Controls.Add(t.View);
-            t.View.Visible = false;
-            t.Ready = InitTab(t);
-            t.Ready.ContinueWith(r => { if (r.Exception != null) Core.LogError(r.Exception); }, TaskScheduler.FromCurrentSynchronizationContext());
+            StartView(t);
             if (switchTo || current == null) Select(t);
             else strip.Invalidate();
             return t;
         }
 
-        // 페이지가 새 창을 요구할 때 (target=_blank, window.open) 현재 탭 바로 오른쪽에 새 탭으로 연다
-        async void OnNewWindow(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        void StartView(Tab t)
         {
+            webHost.Controls.Add(t.View);
+            t.View.Visible = false;
+            t.Ready = InitTab(t);
+            t.Ready.ContinueWith(r => { if (r.Exception != null) Core.LogError(r.Exception); }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
+        // 1분 안에 네 번째로 멈췄는지 (다시 열기를 끝없이 되풀이하지 않게)
+        public static bool TooManyCrashes(List<double> times, double now)
+        {
+            times.RemoveAll(x => now - x > 60);
+            times.Add(now);
+            return times.Count > 3;
+        }
+
+        void OnProcessFailed(Tab t, CoreWebView2ProcessFailedKind kind)
+        {
+            if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+            {
+                if (restarting || IsDisposed) return;   // 탭마다 한 번씩 오므로 처음 것만
+                restarting = true;
+                BeginInvoke((Action)RestartViews);
+            }
+            else if (kind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+            {
+                bool stop = TooManyCrashes(t.Crashes, clock.Elapsed.TotalSeconds);
+                AddLog("⚠️ 페이지가 멈춤" + (stop ? " (반복되어 다시 열지 않음)" : " - 다시 불러옴"));
+                if (stop) ShowMessage("페이지가 계속 멈춥니다. 새로고침(F5)을 누르면 다시 불러옵니다.", 7000);
+                else BeginInvoke((Action)(() => { if (tabs.Contains(t) && !restarting) t.Core.Reload(); }));
+            }
+        }
+
+        // 웹 엔진 전체가 꺼지면 웹 화면은 다시 쓸 수 없다 → 탭마다 새로 만들고 보던 주소를 다시 연다
+        void RestartViews()
+        {
+            restarting = false;
+            bool stop = TooManyCrashes(engineCrashes, clock.Elapsed.TotalSeconds);
+            AddLog("⚠️ 웹 엔진이 꺼져 다시 시작함" + (stop ? " (반복되어 페이지는 열지 않음)" : ""));
+            findActive = false;
+            foreach (var t in tabs.ToList())
+            {
+                if (stop)
+                {
+                    RememberClosed(t.Url);
+                    t.Pending = null;
+                }
+                var old = t.View;
+                t.View = Tab.NewView();
+                t.Loading = false;
+                webHost.Controls.Remove(old);
+                old.Dispose();
+                StartView(t);
+            }
+            Select(current);
+            ShowMessage(stop ? "웹 엔진이 계속 꺼져 빈 화면으로 열었습니다. Ctrl+Shift+T로 보던 페이지를 다시 열 수 있습니다."
+                : "웹 엔진이 꺼져 페이지를 다시 열었습니다.", 7000);
+        }
+
+        // 페이지가 새 창을 요구할 때 (target=_blank, window.open) 현재 탭 바로 오른쪽에 새 탭으로 연다
+        async void OnNewWindow(Tab opener, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            if (!e.IsUserInitiated)   // 누르지 않았는데 저절로 뜨는 창
+            {
+                e.Handled = true;
+                Uri u;
+                string host = Uri.TryCreate(e.Uri, UriKind.Absolute, out u) ? u.Host : "";
+                AddLog("⚠️ 팝업 차단: " + host);
+                ShowMessage("🚫 저절로 열리는 팝업을 차단했습니다: " + host, 5000);
+                return;
+            }
             var deferral = e.GetDeferral();
+            Tab t = null;
             try
             {
-                var t = NewTab(null, true, false, tabs.IndexOf(current) + 1);
+                t = NewTab(null, true, false, tabs.IndexOf(current) + 1);
                 if (t == null) { e.Handled = true; return; }
+                t.Opener = opener;
                 await t.Ready;
                 e.NewWindow = t.Core;
             }
-            catch (Exception ex) { Core.LogError(ex); e.Handled = true; }
+            catch (Exception ex)
+            {
+                Core.LogError(ex);
+                e.Handled = true;
+                CloseTab(tabs.IndexOf(t));   // 빈 탭을 남기지 않는다
+            }
             finally { deferral.Complete(); }
         }
 
@@ -747,18 +864,20 @@ namespace YDBrowser
         {
             int i = tabs.IndexOf(t);
             if (i < 0) return;
-            string url = t.Url;
-            if (url != "" && url != "about:blank")
-            {
-                closedTabs.Add(url);
-                if (closedTabs.Count > Core.ClosedTabsMax) closedTabs.RemoveAt(0);
-            }
+            RememberClosed(t.Url);
             tabs.RemoveAt(i);
             if (t == current) Select(tabs[Math.Min(i, tabs.Count - 1)]);
             webHost.Controls.Remove(t.View);
             t.View.Dispose();
             strip.Current = tabs.IndexOf(current);
             strip.Invalidate();
+        }
+
+        void RememberClosed(string url)
+        {
+            if (url == "" || url == "about:blank") return;
+            closedTabs.Add(url);
+            if (closedTabs.Count > Core.ClosedTabsMax) closedTabs.RemoveAt(0);
         }
 
         void ReopenClosedTab()
@@ -773,7 +892,7 @@ namespace YDBrowser
         void ShowTabMenu(int index, Point screen)
         {
             var t = tabs[index];
-            var m = new ContextMenuStrip { Font = Ui.Font };
+            var m = new ProtectedMenu { Font = Ui.Font };
             m.Items.Add("오른쪽에 새 탭", null, (s, e) => NewTab(null, true, true, index + 1));
             m.Items.Add("URL 복사", null, (s, e) => { if (t.Url != "") Clipboard.SetText(t.Url); });
             m.Items.Add("새로고침", null, (s, e) => { if (t.Core != null) t.Core.Reload(); });
@@ -871,11 +990,25 @@ namespace YDBrowser
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             history.Clear();
             closedTabs.Clear();
-            SaveData();
-            var t = tabs.FirstOrDefault(x => x.Core != null);
-            if (t != null)
-                try { await t.Core.Profile.ClearBrowsingDataAsync(); }
-                catch (Exception ex) { AddLog("⚠️ 캐시·쿠키 삭제 실패: " + ex.Message); }
+            var failed = new List<string>();
+            if (!SaveData()) failed.Add("방문 기록");
+            try
+            {
+                var t = tabs.FirstOrDefault(x => x.Core != null);
+                if (t == null) throw new InvalidOperationException("웹 화면이 준비되지 않음");
+                await t.Core.Profile.ClearBrowsingDataAsync();
+            }
+            catch (Exception ex)
+            {
+                failed.Add("캐시·쿠키");
+                AddLog("⚠️ 캐시·쿠키 삭제 실패: " + ex.Message);
+            }
+            if (failed.Count > 0)
+            {
+                AddLog("⚠️ 인터넷 사용 기록을 다 지우지 못함: " + string.Join(", ", failed));
+                FlashAlert("지우지 못한 것이 있습니다: " + string.Join(", ", failed) + ". 프로그램을 다시 시작한 뒤 한 번 더 삭제하세요.", 10000);
+                return;
+            }
             AddLog("인터넷 사용 기록 삭제 (방문 기록, 캐시, 쿠키)");
             ShowMessage("인터넷 사용 기록을 삭제했습니다.", 3000);
         }
@@ -895,6 +1028,7 @@ namespace YDBrowser
         void OnUrlChanged(Tab t)
         {
             string url = t.Url;
+            if (url != "" && url != "about:blank") t.Pending = url;
             if (t == current)
             {
                 if (!omni.Box.Focused) ShowUrl(url);
@@ -1074,6 +1208,8 @@ namespace YDBrowser
         }
 
         // ---------- 북마크 / 기록 ----------
+        const string NotSaved = " (파일에 저장하지 못해 다시 시작하면 되돌아갑니다)";
+
         void AddBookmark()
         {
             if (current == null) return;
@@ -1083,9 +1219,9 @@ namespace YDBrowser
             string title = AskText("북마크 추가", "이름:", current.Title == "새 탭" ? url : current.Title);
             if (string.IsNullOrEmpty(title)) return;
             bookmarks.Add(new Dictionary<string, object> { { "title", title }, { "url", url } });
-            SaveData();
+            bool saved = SaveData();
             BookmarksChanged();
-            ShowMessage("북마크에 추가했습니다.", 3000);
+            ShowMessage("북마크에 추가했습니다." + (saved ? "" : NotSaved), 3000);
         }
 
         // 주소창의 별(☆/★), Ctrl+D: 없으면 추가, 이미 있으면 삭제
@@ -1099,9 +1235,9 @@ namespace YDBrowser
         void RemoveBookmarkUrl(string url)
         {
             bookmarks = bookmarks.Where(b => (string)b["url"] != url).ToList();
-            SaveData();
+            bool saved = SaveData();
             BookmarksChanged();
-            ShowMessage("북마크를 삭제했습니다.", 3000);
+            ShowMessage("북마크를 삭제했습니다." + (saved ? "" : NotSaved), 3000);
         }
 
         void BookmarksChanged()
@@ -1160,9 +1296,10 @@ namespace YDBrowser
                     {
                         if (MessageBox.Show(d, "방문 기록을 모두 삭제할까요?", "기록 삭제", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
                         history.Clear();
-                        SaveData();
+                        bool saved = SaveData();
                         fill();
-                        AddLog("방문 기록 삭제");
+                        AddLog("방문 기록 삭제" + (saved ? "" : NotSaved));
+                        if (!saved) MessageBox.Show(d, "방문 기록 파일을 지우지 못했습니다. 프로그램을 다시 시작한 뒤 한 번 더 삭제하세요.", "기록 삭제");
                     };
                     bottom.Controls.Add(clear);
                 }
@@ -1452,6 +1589,7 @@ namespace YDBrowser
 
         // 자체 시험용: 단축키가 무엇에 연결되는지
         public bool HasShortcut(Keys k) { return Shortcut(k) != null; }
+        public int BookmarkCount { get { return bookmarks.Count; } }
     }
 
     // 주소 줄 아래 2픽셀 파란 진행 표시

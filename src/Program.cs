@@ -3,10 +3,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 
@@ -14,8 +17,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.1.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("2.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.2.0.0")]
 
 namespace YDBrowser
 {
@@ -56,8 +59,65 @@ namespace YDBrowser
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             Application.ThreadException += (s, e) => Core.LogError(e.Exception);
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Core.LogError(e.ExceptionObject as Exception);
+            // 같은 폴더의 프로그램을 둘 켜면 나중에 저장한 쪽이 북마크를 덮어쓰므로 하나만 켠다 (다른 폴더에 둔 것은 따로 켜짐)
+            Mutex mutex = null;
+            try { mutex = new Mutex(false, MutexName(App.BaseDir)); }
+            catch (UnauthorizedAccessException) { }   // 관리자 권한으로 이미 켜져 있음
+            if (mutex == null || !WaitMyTurn(mutex))
+            {
+                if (!ShowRunning()) MessageBox.Show(App.Name + "가 이미 실행 중입니다.", App.Name);
+                return 0;
+            }
             Application.Run(new MainForm());
+            GC.KeepAlive(mutex);
             return 0;
+        }
+
+        public static string MutexName(string dir)
+        {
+            using (var sha = SHA256.Create())
+                return "Local\\YDBrowser_" + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(dir.TrimEnd('\\').ToLowerInvariant()))).Replace("-", "");
+        }
+
+        // 켜져 있는 창이 있으면 바로 false. 창이 없으면 막 닫히는 중일 수 있으니 3초까지 기다린다
+        static bool WaitMyTurn(Mutex mutex)
+        {
+            for (int i = 0; i < 15; i++)
+            {
+                try { if (mutex.WaitOne(i == 0 ? 0 : 200)) return true; }
+                catch (AbandonedMutexException) { return true; }   // 먼저 켠 쪽이 강제로 꺼짐
+                if (RunningWindow() != IntPtr.Zero) return false;
+            }
+            return false;
+        }
+
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int cmd);
+
+        static IntPtr RunningWindow()
+        {
+            using (var me = Process.GetCurrentProcess())
+                foreach (var p in Process.GetProcessesByName(me.ProcessName))
+                    using (p)
+                        try
+                        {
+                            if (p.Id != me.Id && string.Equals(p.MainModule.FileName, me.MainModule.FileName, StringComparison.OrdinalIgnoreCase)
+                                && p.MainWindowHandle != IntPtr.Zero) return p.MainWindowHandle;
+                        }
+                        catch (Exception) { }   // 권한이 다르거나 그새 꺼진 프로세스
+            return IntPtr.Zero;
+        }
+
+        // 이미 켜져 있는 창을 앞으로 (설정 같은 창이 열려 있으면 그 창을)
+        static bool ShowRunning()
+        {
+            var h = RunningWindow();
+            if (h == IntPtr.Zero) return false;
+            if (IsIconic(h)) ShowWindow(h, 9);   // SW_RESTORE
+            SetForegroundWindow(GetLastActivePopup(h));
+            return true;
         }
     }
 
@@ -78,7 +138,7 @@ namespace YDBrowser
         {
             var tests = new Dictionary<string, Action>
             {
-                { "주소창 입력 해석", Resolve }, { "버전·연결 표시", VersionsAndIcon }, { "암호화 저장", Store },
+                { "주소창 입력 해석", Resolve }, { "버전·연결 표시", VersionsAndIcon }, { "암호화 저장", Store }, { "잠긴 파일", LockedFiles },
                 { "설정 검사", SettingsCheck }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan },
                 { "웹 엔진", Engine }, { "화면·단축키", Window },
             };
@@ -117,7 +177,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.1.1", "버전 표기 " + App.Version);
+            Check(App.Version == "2.2", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -144,6 +204,31 @@ namespace YDBrowser
             bool threw = false;
             try { Core.LoadStore(p); } catch (Exception) { threw = true; }
             Check(threw, "깨진 파일은 예외");
+            Directory.Delete(d, true);
+        }
+
+        static void LockedFiles()
+        {
+            string d = TempDir(), p = Path.Combine(d, "browser_data.json"), sp = Path.Combine(d, "settings.json");
+            Core.DumpStore(p, new Dictionary<string, object> { { "bookmarks", new[] { new Dictionary<string, object> { { "title", "a" }, { "url", "https://a.com" } } } } });
+            File.WriteAllText(sp, "{\"home_url\":\"https://a.com\"}");
+            byte[] before = File.ReadAllBytes(p);
+            MainForm f;
+            using (new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.None)) f = new MainForm(d);
+            using (f)
+            {
+                Check(f.BookmarkCount == 0 && !f.SaveData(), "잠긴 파일이면 저장하지 않음");
+                Check(File.ReadAllBytes(p).SequenceEqual(before) && Directory.GetFiles(d, "*.broken_*").Length == 0, "잠긴 파일이어도 북마크가 남는다");
+            }
+            using (f = new MainForm(d)) Check(f.BookmarkCount == 1 && f.SaveData(), "잠금이 풀리면 다시 읽고 저장");
+            bool locked = false;
+            using (new FileStream(sp, FileMode.Open, FileAccess.Read, FileShare.None)) Core.LoadSettings(sp, () => locked = true);
+            Check(locked, "잠긴 설정 파일 알림");
+            locked = false;
+            Core.LoadSettings(Path.Combine(d, "none.json"), () => locked = true);
+            Check(!locked, "없는 설정 파일은 잠김이 아님");
+            File.WriteAllText(p, "YDB1garbage");
+            using (f = new MainForm(d)) Check(f.SaveData() && Directory.GetFiles(d, "*.broken_*").Length == 1, "깨진 파일은 따로 보관하고 새로 저장");
             Directory.Delete(d, true);
         }
 
@@ -194,6 +279,10 @@ namespace YDBrowser
         {
             Check(Native.FreshF11(true, 1000) && !Native.FreshF11(true, 1500) && !Native.FreshF11(true, 1530) && !Native.FreshF11(false, 1600)
                 && Native.FreshF11(true, 1700) && Native.FreshF11(true, 4000) && !Native.FreshF11(false, 4100), "F11 길게 눌러도 한 번만");
+            var times = new List<double>();
+            Check(!MainForm.TooManyCrashes(times, 1) && !MainForm.TooManyCrashes(times, 2) && !MainForm.TooManyCrashes(times, 3) && MainForm.TooManyCrashes(times, 4)
+                && !MainForm.TooManyCrashes(times, 100), "계속 멈추면 다시 열기 중단");
+            Check(Program.MutexName("C:\\A") == Program.MutexName("c:\\a\\") && Program.MutexName("C:\\A") != Program.MutexName("C:\\B"), "중복 실행은 폴더별로 구분");
             using (var f = new MainForm())
             {
                 var h = f.Handle;

@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Reflection;
 using System.Windows.Forms;
 
 namespace YDBrowser
@@ -20,6 +21,16 @@ namespace YDBrowser
         }
 
         public static int S(int px) { return (int)Math.Round(px * Scale); }
+
+        // 풍선 도움말도 별도 창이라 캡처 방지를 따로 적용한다 (탭 제목·북마크 주소가 보이므로)
+        public static ToolTip NewTip()
+        {
+            var t = new ToolTip();
+            t.Popup += (s, e) => Native.ProtectWindow((IntPtr)TipHandle.GetValue(t, null));
+            return t;
+        }
+        static readonly PropertyInfo TipHandle = typeof(ToolTip).GetProperty("Handle", BindingFlags.Instance | BindingFlags.NonPublic);   // 공개된 방법이 없음
+
         public static Color Hex(string h) { return ColorTranslator.FromHtml(h); }
 
         public static GraphicsPath Round(Rectangle r, int radius, bool topOnly = false)
@@ -48,7 +59,7 @@ namespace YDBrowser
         bool hover, down;
         public bool Round = true;
         public Color Fore = Ui.Sub;
-        readonly ToolTip tip = new ToolTip();
+        readonly ToolTip tip = Ui.NewTip();
 
         public IconButton(string text, string tooltip, int size, float fontPt)
         {
@@ -95,7 +106,7 @@ namespace YDBrowser
         public int Current = -1;
         int hover = -1, dragFrom = -1;
         bool hoverClose, hoverNew;
-        readonly ToolTip tip = new ToolTip();
+        readonly ToolTip tip = Ui.NewTip();
         string tipText = "";
         public event Action<int> Selected, CloseRequested;
         public event Action<int, int> Moved;
@@ -253,7 +264,7 @@ namespace YDBrowser
         public readonly TextBox Box;
         public readonly Label Sec;
         public readonly IconButton Star;
-        readonly ToolTip tip = new ToolTip();
+        readonly ToolTip tip = Ui.NewTip();
         bool focused;
 
         public Omnibox()
