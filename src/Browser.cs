@@ -2553,7 +2553,7 @@ namespace YDBrowser
                     if (t == current && !omni.Box.Focused) ShowUrl(t.Url);   // 주소창에 친, 열지 않은 주소를 지운다
                     if (!IsBlank(t) || t.Pinned) return;   // 고정 탭은 주소를 남겨 다음에 다시 묻는다
                     t.Pending = null;   // 빈 탭에 주소를 남겨 두면 다음에 탭을 복원할 때 또 묻는다
-                    if (t.Opener != null) CloseToOpener(t);   // 링크가 연 새 탭
+                    if (tabs.Contains(t.Opener)) CloseToOpener(t);   // 링크가 연 새 탭. 연 탭이 없으면 마지막 탭일 수 있어 시작 페이지(http)를 끝없이 다시 묻게 된다
                     else RememberClosed(t, url);
                     return;
                 }
