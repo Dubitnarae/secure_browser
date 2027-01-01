@@ -92,6 +92,8 @@ namespace YDBrowser
             return GetLastInputInfo(ref i) ? ((uint)Environment.TickCount - i.dwTime) / 1000.0 : 0;
         }
 
+        [DllImport("user32.dll")] public static extern bool IsClipboardFormatAvailable(uint format);
+
         delegate bool EnumProc(IntPtr h, IntPtr l);
         [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint thread, EnumProc p, IntPtr l);
         [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
@@ -228,6 +230,7 @@ namespace YDBrowser
         bool locked, startPending, askingPaste;   // startPending: 잠긴 채 시작해서 아직 탭을 열지 않음
         int pinFails;
         double pinWaitUntil, lastIdleCheck;
+        readonly System.Windows.Forms.Timer lockTimer = new System.Windows.Forms.Timer { Interval = 250 };   // 잠긴 동안만: 새로 뜬 엔진 창을 닫는다
         public string UpdateStage;   // 창이 닫힌 뒤 바꿔 넣을 새 버전 폴더 (Program.Main 이 처리)
         string savedTabs, saveError;
         readonly List<KeyValuePair<object, CoreWebView2DownloadOperation>> downloads = new List<KeyValuePair<object, CoreWebView2DownloadOperation>>();   // (시작한 웹 화면, 다운로드)
@@ -289,7 +292,7 @@ namespace YDBrowser
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
             Settings = Core.LoadSettings(settingsFile, () => settingsLocked = true);
             LoadData();
-            if (settingsLocked) startupNotice = (startupNotice != null ? startupNotice + "\n\n" : "") + "설정 파일이 잠겨 있어 기본 설정으로 시작합니다. 원래 설정을 지키기 위해 이번에는 설정을 저장하지 않습니다.";
+            if (settingsLocked) startupNotice = (startupNotice != null ? startupNotice + "\n\n" : "") + "설정 파일이 잠겨 있어 기본 설정으로 시작합니다. 원래 설정을 지키기 위해 이번에는 설정을 저장하지 않습니다.\n\n정해 둔 화면 잠금(PIN)과 붙여넣기 경고의 지정 단어도 이번에는 적용되지 않습니다. 잠시 뒤 프로그램을 다시 시작하세요.";
             strip.Tabs = tabs;
 
             // 화면: 크롬처럼 [탭 줄] [주소 줄] [북마크바] [진행 표시] [웹 화면] [찾기 줄] [알림 줄]
@@ -489,7 +492,7 @@ namespace YDBrowser
             add("원래 크기", "Ctrl+0", () => Zoom(0));
             add("전체 화면", "F11", ToggleFullscreen);
             m.Items.Add(new ToolStripSeparator());
-            add("화면 잠금", "Ctrl+Shift+L", LockNow);
+            add("화면 잠금", "Ctrl+Alt+L", LockNow);
             protectItem = add("캡처 방지", "", ToggleProtection);
             protectItem.Checked = true;
             logItem = add("보안 로그", "", ToggleLogWindow);
@@ -694,16 +697,8 @@ namespace YDBrowser
             timer.Start();
             CheckCaptureTools();
             if (B("check_updates") && S("last_update_check") != DateTime.Now.ToString("yyyy-MM-dd"))
-            {
-                var once = new System.Windows.Forms.Timer { Interval = 3000 };
-                once.Tick += (s, ev) =>
-                {
-                    if (locked) return;   // 잠금을 푼 뒤에 알린다
-                    once.Dispose();
-                    CheckForUpdates(false);
-                };
-                once.Start();
-            }
+                WhenUnlocked(() => CheckForUpdates(false));
+            lockTimer.Tick += (s, ev) => CloseEngineWindows();
             try
             {
                 var options = new CoreWebView2EnvironmentOptions { Language = "ko" };
@@ -735,10 +730,11 @@ namespace YDBrowser
             // 웹 화면에서 누른 단축키는 창(ProcessCmdKey)이 아니라 여기로만 온다. 엔진이 답을 기다리는 중이라 실행은 뒤로 미룬다
             view.KeyDown += (s, a) =>
             {
+                if (PageKeys.Contains(a.KeyData)) return;
                 Action act = KeyAction(a.KeyData);
                 if (act == null) return;
                 a.Handled = true;
-                BeginInvoke(act);
+                BeginInvoke((Action)(() => { if (!locked) act(); }));
             };
             var st = c.Settings;
             st.AreDevToolsEnabled = false;                // 개발자 도구(F12) 막기
@@ -800,9 +796,13 @@ namespace YDBrowser
                 // 카메라·마이크·위치 등은 엔진이 사이트마다 사용자에게 묻고, 고른 답을 기억한다
                 string host;
                 try { host = new Uri(a.Uri).Host; } catch (UriFormatException) { host = a.Uri; }
-                AddLog("권한 요청: " + PermissionName(a.PermissionKind) + " (" + LogSite(t, host) + ")");
+                AddLog("권한 요청: " + PermissionName(a.PermissionKind) + " (" + LogSite(t, host) + ")" + (locked ? " - 잠겨 있어 이번만 거부" : ""));
+                if (!locked) return;
+                a.State = CoreWebView2PermissionState.Deny;   // PIN 없이 '허용'을 누를 수 없게 묻지 않는다
+                a.SavesInProfile = false;
             };
-            c.NotificationReceived += (s, a) => { if (locked) a.Handled = true; };   // 잠긴 동안 알림 내용이 화면에 뜨지 않게
+            // 잠긴 동안 알림 내용이 화면에 뜨지 않게. 서비스 워커가 보낸 알림은 이 이벤트가 오지 않아 lockTimer 가 닫는다 (0.5초쯤 보일 수 있음)
+            c.NotificationReceived += (s, a) => { if (locked) a.Handled = true; };
             c.ScreenCaptureStarting += (s, a) =>
             {
                 a.Cancel = true;   // 웹 페이지의 화면 공유·녹화
@@ -945,6 +945,7 @@ namespace YDBrowser
         {
             if (t == null) return;
             var old = current;
+            if (old != null && old.Private && !t.Private) findInput.Text = "";   // 시크릿 탭에서 찾던 글자를 남기지 않는다
             current = t;
             t.View.Visible = true;
             t.View.BringToFront();
@@ -1130,6 +1131,7 @@ namespace YDBrowser
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             bool all = MessageBox.Show(this, "저장한 비밀번호, 자동 완성, 사이트 권한(카메라·마이크 등)도 삭제할까요?\n'아니요'를 누르면 그대로 남습니다.", "인터넷 사용 기록 삭제",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+            if (locked) return;   // '아니요'가 아니라 자동으로 잠기며 닫혔다
             clearing = true;
             try { await ClearData(all); }
             finally { clearing = false; }
@@ -1143,7 +1145,7 @@ namespace YDBrowser
             if (!SaveData()) failed.Add("방문 기록");
             try
             {
-                await UseProfile(async p =>
+                Func<CoreWebView2Profile, Task> work = async p =>
                 {
                     if (all)
                     {
@@ -1152,7 +1154,10 @@ namespace YDBrowser
                     }
                     else await p.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.AllSite | CoreWebView2BrowsingDataKinds.DiskCache
                         | CoreWebView2BrowsingDataKinds.BrowsingHistory | CoreWebView2BrowsingDataKinds.DownloadHistory);
-                });
+                };
+                await UseProfile(work);
+                var hidden = tabs.FirstOrDefault(x => x.Private && x.Core != null);   // 시크릿 탭들은 프로필 하나를 같이 쓴다
+                if (hidden != null) await work(hidden.Core.Profile);
             }
             catch (Exception ex)
             {
@@ -1726,8 +1731,9 @@ namespace YDBrowser
             foreach (var d in Application.OpenForms.OfType<Dialog>().ToList()) d.DialogResult = DialogResult.Cancel;
             Native.CancelMessageBoxes();
             CloseEngineWindows();
+            lockTimer.Start();
             ActiveControl = lockBox;
-            if (fullscreen) ToggleFullscreen();
+            if (fullscreen && WindowState != FormWindowState.Minimized) ToggleFullscreen();   // 최소화한 창이 저절로 펼쳐지지 않게
         }
 
         protected override void OnActivated(EventArgs e)
@@ -1744,7 +1750,7 @@ namespace YDBrowser
                 var t = tabs.FirstOrDefault(x => x.Core != null);
                 if (t != null) Native.CloseWindows(t.Core.BrowserProcessId);
             }
-            catch (Exception ex) { Core.LogError(ex); }   // 웹 엔진이 막 꺼진 때
+            catch (Exception) { }   // 웹 엔진이 막 꺼진 때 (0.25초마다 부르므로 적지 않는다)
         }
 
         void TryUnlock()
@@ -1758,6 +1764,8 @@ namespace YDBrowser
                 return;
             }
             if (pin == "") return;
+            lockNote.Text = "확인하는 중…";   // 느린 PC 에서는 1초 넘게 걸린다
+            lockNote.Refresh();
             if (!Core.CheckPin(S("lock_pin"), pin))
             {
                 pinFails++;
@@ -1768,6 +1776,7 @@ namespace YDBrowser
             }
             pinFails = 0;
             locked = false;
+            lockTimer.Stop();
             AddLog("화면 잠금 해제");
             UpdateCover();
             if (startPending)
@@ -1788,7 +1797,7 @@ namespace YDBrowser
         {
             double now = clock.Elapsed.TotalSeconds, idle = Math.Max(now - lastIdleCheck, Native.IdleSeconds());
             lastIdleCheck = now;
-            if (locked) { CloseEngineWindows(); return; }   // 잠긴 뒤에 새로 뜬 창
+            if (locked) return;
             int min = int.Parse(S("lock_minutes"));
             if (min > 0 && S("lock_pin") != "" && idle >= min * 60) Lock("자리 비움 " + min + "분");
         }
@@ -1859,6 +1868,7 @@ namespace YDBrowser
                             list.Items.Add(x.PermissionOrigin + "   " + PermissionName(x.PermissionKind) + ": " + (x.PermissionState == CoreWebView2PermissionState.Allow ? "허용" : "차단")
                                 + (IsFixedPermission(x) ? " (바꿀 수 없음)" : ""));
                         note.Text = rows.Count == 0 ? "허용하거나 차단한 사이트가 없습니다." : "바꿀 줄을 고르고 아래 단추를 누르세요. 이미 열린 페이지는 새로고침해야 적용됩니다.";
+                        if (tabs.Any(x => x.Private)) note.Text += "\n시크릿 탭에서 고른 권한은 여기에 나오지 않고, 시크릿 탭을 모두 닫으면 지워집니다.";
                     }
                     catch (Exception ex)
                     {
@@ -1897,7 +1907,21 @@ namespace YDBrowser
         {
             if (t == null || t.Core == null || !B("paste_warning") || !Core.IsAiSite(t.Url)) return null;
             List<string> risks;
-            try { risks = Clipboard.ContainsText() ? Core.FindSensitive(Clipboard.GetText(), ((object[])Settings["paste_words"]).OfType<string>()) : new List<string>(); }
+            try
+            {
+                string text = Clipboard.GetText();
+                // 다른 프로그램이 잠깐 잡고 있으면 예외 없이 빈 글이 온다 → 글이 있다고 되어 있는데 비었으면 다시 읽고, 그래도면 못 읽은 것 (13 = CF_UNICODETEXT)
+                for (int i = 0; i < 5 && text == "" && Native.IsClipboardFormatAvailable(13); i++)
+                {
+                    Thread.Sleep(50);
+                    text = Clipboard.GetText();
+                }
+                if (text == "" && Native.IsClipboardFormatAvailable(13)) throw new ExternalException();
+                risks = Core.FindSensitive(text, ((object[])Settings["paste_words"]).OfType<string>());
+                // 서식만 있는 글은 한글이 깨져 읽혀 내용을 검사하지 못한다 → 글자가 있으면 묻는다 (그림만 있으면 그냥 통과)
+                if (text == "" && Native.IsClipboardFormatAvailable((uint)DataFormats.GetFormat(DataFormats.Html).Id)
+                    && Core.HtmlHasText(Clipboard.GetText(TextDataFormat.Html))) risks.Add("확인하지 못한 내용(서식으로만 된 글)");
+            }
             catch (ExternalException) { risks = new List<string> { "확인하지 못한 내용(다른 프로그램이 클립보드를 쓰는 중)" }; }
             if (risks.Count == 0) return null;
             return () => AskPaste(t, command, string.Join(", ", risks));
@@ -1950,6 +1974,19 @@ namespace YDBrowser
             Task.Run(() => Updater.LatestJson()).ContinueWith(r => OnUpdateReply(r, manual), TaskScheduler.FromCurrentSynchronizationContext());
         }
 
+        // 3초 뒤에, 잠겨 있으면 잠금을 푼 뒤에 한다
+        void WhenUnlocked(Action act)
+        {
+            var once = new System.Windows.Forms.Timer { Interval = 3000 };
+            once.Tick += (s, e) =>
+            {
+                if (locked) return;
+                once.Dispose();
+                act();
+            };
+            once.Start();
+        }
+
         void OnUpdateReply(Task<string> r, bool manual)
         {
             string tag, page, body;
@@ -1975,6 +2012,7 @@ namespace YDBrowser
                 var answer = MessageBox.Show(this, "새 버전 " + tag + " 이(가) 나왔습니다. (현재 v" + App.Version + ")\n\n" + body + "\n\n" +
                     (urls != null ? "지금 업데이트할까요?\n'확인'을 누르면 프로그램이 꺼졌다가 새 버전으로 다시 켜집니다. 웹 페이지에 쓰던 글은 사라지니 먼저 저장하세요." : "다운로드 페이지를 열까요?"),
                     "새 버전이 있습니다", MessageBoxButtons.OKCancel, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2);   // 저절로 뜨는 창이라 글을 치던 키(Enter·Y)로 승낙되지 않게
+                if (locked && !manual) { WhenUnlocked(() => OnUpdateReply(r, false)); return; }   // 답한 것이 아니라 자동으로 잠기며 닫혔다
                 if (answer != DialogResult.OK) return;
                 if (urls != null) InstallUpdate(urls, page);
                 else OpenReleasePage(page);
@@ -2079,6 +2117,12 @@ namespace YDBrowser
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
+        // 웹 화면에 포커스가 있으면 페이지가 받는 키: 웹 앱이 많이 쓴다 (팝업 닫기, 밑줄, 저장, 찾아 바꾸기 등). 엔진은 페이지가 그 키를 썼는지 알려 주지 않는다
+        static readonly HashSet<Keys> PageKeys = new HashSet<Keys>
+        {
+            Keys.Escape, Keys.Control | Keys.K, Keys.Control | Keys.E, Keys.Control | Keys.U, Keys.Control | Keys.S, Keys.Control | Keys.H, Keys.Control | Keys.D,
+        };
+
         // 누른 키로 할 일. null 이면 키를 웹 화면이나 입력 칸에 그대로 보낸다
         Action KeyAction(Keys k)
         {
@@ -2086,7 +2130,6 @@ namespace YDBrowser
             bool inPage = !omni.Box.ContainsFocus && !findBar.ContainsFocus;
             // 원격 화면을 조작하는 중이면 단축키를 원격 컴퓨터로 보낸다 (빠져나올 수 있게 F11 만 남김)
             if (k != Keys.F11 && current != null && Core.IsRemoteDesktop(current.Url) && inPage) return null;
-            if (inPage && (k == (Keys.Control | Keys.K) || k == (Keys.Control | Keys.E))) return null;   // 웹 앱이 많이 쓰는 키 (주소창은 Ctrl+L)
             string paste = inPage ? PasteCommand(k) : null;
             return paste != null ? HoldPaste(current, paste) : Shortcut(k);
         }
@@ -2104,7 +2147,7 @@ namespace YDBrowser
             if (al && code == Keys.Home) return GoHome;
             if (c && code == Keys.T) return () => NewTab(null);
             if (cs && code == Keys.N) return () => NewTab(null, isPrivate: true);
-            if (cs && code == Keys.L) return LockNow;
+            if (k == (Keys.Control | Keys.Alt | Keys.L)) return LockNow;   // Ctrl+Shift+L 은 웹 문서의 왼쪽 정렬
             if (cs && code == Keys.T) return ReopenClosedTab;
             if (c && (code == Keys.W || code == Keys.F4)) return () => CloseTab(tabs.IndexOf(current));
             if (c && (code == Keys.Tab || code == Keys.PageDown)) return () => SwitchTab(1);
@@ -2187,6 +2230,7 @@ namespace YDBrowser
             var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
             ok.Click += (s, e) =>
             {
+                Cursor.Current = Cursors.WaitCursor;
                 string wrong = old != null && !Core.CheckPin(stored, old.Text) ? "지금 PIN이 맞지 않습니다."
                     : pin.Text != again.Text ? "새 PIN 두 개가 서로 다릅니다."
                     : pin.Text.Length < Core.PinMin && !(old != null && pin.Text == "") ? "PIN은 " + Core.PinMin + "자 이상이어야 합니다." : null;
@@ -2240,7 +2284,7 @@ namespace YDBrowser
                 c.Margin = new Padding(Ui.S(4));
                 g.Controls.Add(c);
             };
-            home = new TextBox { Text = (string)s["home_url"], Width = Ui.S(320) };
+            home = new TextBox { Text = (string)s["home_url"], Width = Ui.S(280) };
             row("시작 페이지", home);
             engine = Combo(Core.SearchEngines.ToDictionary(kv => kv.Key, kv => kv.Value[0]), (string)s["search_engine"]);
             row("검색 엔진", engine);
@@ -2277,14 +2321,14 @@ namespace YDBrowser
             row("추적 방지", tracking);
             pasteWarning = new CheckBox { Text = "주민등록번호·카드번호·지정 단어가 있으면 묻기", AutoSize = true, Checked = (bool)s["paste_warning"] };
             row("AI 사이트에 붙여넣기", pasteWarning);
-            words = new TextBox { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, Width = Ui.S(320), Height = Ui.S(60),
+            words = new TextBox { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, Width = Ui.S(280), Height = Ui.S(60),
                 Lines = ((object[])s["paste_words"]).OfType<string>().ToArray() };
             row("지정 단어 (한 줄에 하나)", words);
             capture = Combo(Core.CaptureActions, (string)s["capture_tool_action"]);
             row("녹화·원격 프로그램 감지 시", capture);
-            allow = new CheckedListBox { CheckOnClick = true, Width = Ui.S(320), Height = Ui.S(96) };
+            allow = new CheckedListBox { CheckOnClick = true, Width = Ui.S(280), Height = Ui.S(96) };
             foreach (string name in Core.CaptureLabels) allow.Items.Add(name, ((object[])s["capture_tool_allow"]).Contains(name));
-            row("감지 예외 (체크하면 알리지 않음)", allow);
+            row("감지 예외 (알리지 않음)", allow);
             blur = new CheckBox { Text = "다른 창으로 전환하면 화면 가리기", AutoSize = true, Checked = (bool)s["blur_on_inactive"] };
             row("화면 보호", blur);
 

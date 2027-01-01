@@ -247,6 +247,8 @@ namespace YDBrowser
             Check((string)l["search_engine"] == "google" && !(bool)l["downloads"] && (bool)l["save_history"], "잘못된 값은 기본값");
             Check(((object[])l["capture_tool_allow"]).SequenceEqual(new object[] { "VNC" }), "감지 예외 저장");
             var none = Core.LoadSettings(Path.Combine(d, "none.json"));
+            Check((bool)none["permissions_reset"], "파일 없으면 예전 권한 정리를 하지 않음");
+            none["permissions_reset"] = false;
             Check(Core.Js.Serialize(none) == Core.Js.Serialize(Core.DefaultSettings()), "파일 없으면 기본값");
             // 파이썬판이 쓴 settings.json (들여쓰기·한글)
             File.WriteAllText(p, "{\n    \"home_url\": \"https://www.naver.com\",\n    \"start_mode\": \"last\",\n    \"allow_downloads\": false,\n    \"blur_on_inactive\": true\n}", Encoding.UTF8);
@@ -260,9 +262,11 @@ namespace YDBrowser
         {
             string h = Core.HashPin("1234");
             Check(Core.CheckPin(h, "1234") && !Core.CheckPin(h, "1235") && !Core.CheckPin(h, ""), "PIN 맞고 틀림");
-            Check(!h.Contains("1234:") && Core.HashPin("1234") != h, "원문을 저장하지 않음, 같은 PIN 도 값이 다름");
+            Check(!Core.HashPin("비밀번호").Contains("비밀번호") && Core.HashPin("1234") != h, "원문을 저장하지 않음, 같은 PIN 도 값이 다름");
             Check(!Core.CheckPin("", "") && !Core.CheckPin("x", "x") && !Core.CheckPin("1:!!:!!", "1") && !Core.CheckPin("0:AAAAAAAAAAA=:AA==", "1"), "깨진 값은 열리지 않음");
             string d = TempDir();
+            File.WriteAllText(Path.Combine(d, "settings.json"), "{broken");
+            Check((bool)Core.LoadSettings(Path.Combine(d, "settings.json"))["permissions_reset"] && (bool)Core.LoadSettings(Path.Combine(d, "none.json"))["permissions_reset"], "설정을 못 읽었을 때 사이트 권한을 지우지 않음");
             File.WriteAllText(Path.Combine(d, "settings.json"), Core.Js.Serialize(new Dictionary<string, object> { { "lock_pin", h }, { "lock_minutes", "7" } }));
             using (var f = new MainForm(d))
             {
@@ -276,7 +280,12 @@ namespace YDBrowser
         static void Paste()
         {
             Func<string, string> f = s => string.Join(",", Core.FindSensitive(s, new[] { "프로젝트K", "" }));
-            Check(f("번호 900101-1234567 입니다") == "주민등록번호" && f("0001013234567") == "주민등록번호" && f("900101 - 5234567") == "주민등록번호", "주민등록번호");
+            Check(f("번호 900101-1234567 입니다") == "주민등록번호" && f("9001011234568") == "주민등록번호" && f("9001015234561") == "주민등록번호" && f("2011013234567") == "주민등록번호" && f("900101 - 5234567") == "주민등록번호", "주민등록번호");
+            Check(f("900101\t1234568") == "주민등록번호" && f("1\t900101\r\n1234568") == "주민등록번호" && f("９００１０１－１２３４５６７") == "주민등록번호"
+                && f("1.900101-1234567") == "주민등록번호" && f("1.9001011234568") == "주민등록번호" && f("1801011234567 9001011234568") == "주민등록번호", "나뉜 칸·전각·목록 번호 뒤의 주민등록번호");
+            Check(f("1801011234567") == "" && f("8801043014816") == "" && f("900101\t1234567") == "" && f("0.9001011234567") == "" && f("260115\t3500000\r\n260116\t4200000") == "" && f("260115.3500000") == "" && f("1.4111111111111111") == "", "시각·바코드·실수·날짜와 금액 표는 아님");
+            Check(Core.HtmlHasText("") && Core.HtmlHasText("SourceURL:x\n<!--StartFragment--><b>가</b><!--EndFragment-->")
+                && !Core.HtmlHasText("SourceURL:x\n<html><!--StartFragment--><img src=\"a\">&nbsp;<!--EndFragment--></html>"), "서식으로만 된 글");
             Check(f("901301-1234567") == "" && f("900101-9234567") == "" && f("1900101-1234567") == "" && f("900101-12345678") == "" && f("900101-1******") == "", "주민등록번호가 아닌 것");
             Check(f("4111 1111 1111 1111 12/27") == "카드번호" && f("2027 4111-1111-1111-1111") == "카드번호" && f("2027 4111 1111 1111 1111") == "카드번호"
                 && f("378282246310005") == "카드번호" && f("3782 822463 10005") == "카드번호" && f("4111\u00a01111\u00a01111\u00a01111") == "카드번호", "카드번호");
@@ -405,7 +414,7 @@ namespace YDBrowser
                     && f.HasShortcut(Keys.Control | Keys.D9) && f.HasShortcut(Keys.Alt | Keys.Left), "단축키 연결");
                 Check(f.HasShortcut(Keys.Control | Keys.S) && f.HasShortcut(Keys.Control | Keys.P) && f.HasShortcut(Keys.Control | Keys.U)
                     && f.HasShortcut(Keys.Control | Keys.J), "저장·인쇄·소스 보기·다운로드 목록");
-                Check(f.HasShortcut(Keys.Control | Keys.Shift | Keys.N) && f.HasShortcut(Keys.Control | Keys.Shift | Keys.L), "시크릿 탭·화면 잠금");
+                Check(f.HasShortcut(Keys.Control | Keys.Shift | Keys.N) && f.HasShortcut(Keys.Control | Keys.Alt | Keys.L), "시크릿 탭·화면 잠금");
                 uint a;
                 Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a != 0, "캡처 방지 적용");
                 Native.ProtectOn = false;

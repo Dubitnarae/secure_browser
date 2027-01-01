@@ -71,10 +71,12 @@ namespace YDBrowser
         public static Dictionary<string, object> LoadSettings(string path, Action onLocked = null)
         {
             var s = DefaultSettings();
+            bool read = false;
             try
             {
                 var data = Js.DeserializeObject(Retry(() => File.ReadAllText(path, Encoding.UTF8))) as Dictionary<string, object>;
-                if (data != null)
+                read = data != null;
+                if (read)
                     foreach (var key in s.Keys.ToList())
                     {
                         object v;
@@ -86,6 +88,8 @@ namespace YDBrowser
                 if (!(e is IOException || e is ArgumentException || e is InvalidOperationException || e is UnauthorizedAccessException)) throw;
                 if (onLocked != null && IsLocked(e)) onLocked();
             }
+            // 파일이 없거나 못 읽어 처음 값이 됐을 뿐이면 v2.2 용 권한 정리(InitTab)를 다시 돌리지 않는다 (직접 '차단'한 사이트까지 지워진다)
+            if (!read) s["permissions_reset"] = true;
             if (!SearchEngines.ContainsKey((string)s["search_engine"])) s["search_engine"] = "google";
             if (!CaptureActions.ContainsKey((string)s["capture_tool_action"])) s["capture_tool_action"] = "warn";
             if (!StartModes.ContainsKey((string)s["start_mode"])) s["start_mode"] = "home";
@@ -142,19 +146,58 @@ namespace YDBrowser
             return AiSites.Any(d => host == d || host.EndsWith("." + d));
         }
 
-        // 2020년 10월부터 발급된 번호는 검증 숫자가 없어 생년월일과 성별 자리만 본다
-        static readonly Regex JuminRe = new Regex(@"(?<![0-9])[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])[ \u00A0]?[-\u2010-\u2015\u2212]?[ \u00A0]?[1-8][0-9]{6}(?![0-9])");
-        static readonly Regex CardRe = new Regex(@"(?<![0-9])([2-69][0-9]{3}([- \u00A0\u2010-\u2015]?)[0-9]{4}\2[0-9]{4}\2[0-9]{4}|3[47][0-9]{2}([- \u00A0\u2010-\u2015]?)[0-9]{6}\3[0-9]{5})(?![0-9])");
+        // 앞뒤 사이는 하이픈·빈칸, 또는 엑셀의 옆 칸(탭)·줄바꿈
+        static readonly Regex JuminRe = new Regex(@"(?<![0-9])[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?<gap>[ \u00A0]?[-\u2010-\u2015\u2212]?[ \u00A0]?|\t|\r?\n)[1-8][0-9]{6}(?![0-9])");
+        // 소수점 아래로 길게 이어지는 숫자(1.4111111111111111)는 뺀다
+        static readonly Regex CardRe = new Regex(@"(?<![0-9])(?!(?<=[0-9]\.)[0-9]{13})([2-69][0-9]{3}([- \u00A0\u2010-\u2015]?)[0-9]{4}\2[0-9]{4}\2[0-9]{4}|3[47][0-9]{2}([- \u00A0\u2010-\u2015]?)[0-9]{6}\3[0-9]{5})(?![0-9])");
 
         // 붙여 넣을 글에 든 민감한 내용의 종류 (없으면 빈 목록). 찾은 값 자체는 돌려주지 않는다
         public static List<string> FindSensitive(string text, IEnumerable<string> words)
         {
             var found = new List<string>();
-            if (JuminRe.IsMatch(text)) found.Add("주민등록번호");
-            for (var m = CardRe.Match(text); m.Success; m = CardRe.Match(text, m.Index + 1))   // 앞의 다른 숫자와 묶여 놓치지 않게 한 글자씩 옮겨 가며
+            string half = new string(text.Select(c => c >= '\uFF01' && c <= '\uFF5E' ? (char)(c - 0xFEE0) : c).ToArray());   // 전각 숫자·기호를 보통 글자로
+            int split = 0, valid = 0;   // 두 칸으로 나뉜 것: 날짜·금액 표도 열에 하나는 검증 숫자가 우연히 맞으므로, 절반 이상 맞아야 주민등록번호로 본다
+            bool jumin = false;
+            for (var m = JuminRe.Match(half); m.Success && !jumin; m = JuminRe.Match(half, m.Index + 1))
+            {
+                string gap = m.Groups["gap"].Value;
+                var d = m.Value.Where(c => c >= '0' && c <= '9').Select(c => c - '0').ToArray();
+                if (gap == "\t" || gap.EndsWith("\n")) { split++; if (JuminCheck(d)) valid++; }
+                else jumin = gap != "" || IsJumin(d);   // 하이픈·빈칸으로 나눠 쓴 것은 꼴만 본다
+            }
+            if (jumin || valid > 0 && valid * 2 >= split) found.Add("주민등록번호");
+            for (var m = CardRe.Match(half); m.Success; m = CardRe.Match(half, m.Index + 1))   // 앞의 다른 숫자와 묶여 놓치지 않게 한 글자씩 옮겨 가며
                 if (Luhn(m.Value)) { found.Add("카드번호"); break; }
             if (words.Any(w => w != "" && text.IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0)) found.Add("지정 단어");
             return found;
+        }
+
+        // 붙여 쓴 13자리는 시각(1801011234567)·바코드와 헷갈리므로 생년월일과 검증 숫자까지 본다
+        // shortcut: 2020년 10월부터는 번호에 검증 숫자가 없어, 그 뒤에 번호를 바꾼 사람의 것을 하이픈 없이 쓰면 놓칠 수 있다
+        static bool IsJumin(int[] d)
+        {
+            int born = d[0] * 1000 + d[1] * 100 + d[2] * 10 + d[3];   // 년월 네 자리
+            if (d[6] == 3 || d[6] == 4 || d[6] >= 7)   // 2000년 뒤에 태어남
+            {
+                if (born > DateTime.Now.Year % 100 * 100 + DateTime.Now.Month) return false;
+                if (born >= 2010) return true;
+            }
+            return JuminCheck(d);
+        }
+
+        static bool JuminCheck(int[] d)
+        {
+            int sum = 0;
+            for (int i = 0; i < 12; i++) sum += d[i] * (i % 8 + 2);
+            bool foreign = d[6] >= 5;
+            return ((foreign ? 13 : 11) - sum % 11) % 10 == d[12];
+        }
+
+        // 클립보드의 HTML 형식에 눈에 보이는 글자가 있는지 (비어 있으면 못 읽은 것이므로 있다고 본다)
+        public static bool HtmlHasText(string html)
+        {
+            string body = html.Substring(Math.Max(0, html.IndexOf("<!--StartFragment", StringComparison.Ordinal)));   // 앞의 머리말·주소는 빼고
+            return html == "" || !string.IsNullOrWhiteSpace(System.Net.WebUtility.HtmlDecode(Regex.Replace(body, "<[^<>]*>", "")));
         }
 
         // 카드번호 끝자리 검증
