@@ -187,6 +187,7 @@ namespace YDBrowser
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com:8443/") && !Core.IsRemoteDesktop(""), "원격 데스크톱 주소 구분");
             Check(App.Author == "KIM YEONGDO", "개발자 표기");
+            Check(Application.ProductVersion == typeof(App).Assembly.GetName().Version.ToString(), "버전 두 줄이 같음");   // 다르면 업데이트가 매일 되풀이된다
         }
 
         static void Store()
@@ -287,8 +288,25 @@ namespace YDBrowser
                 Check(threw && read("A.dll") == "old" && !File.Exists(Path.Combine(d, "B.dll")), "실패하면 옛 파일로 되돌림");
             }
             Updater.Unpack(good, stage, "a.exe");
+            File.Delete(Path.Combine(stage, "a.exe"));
+            bool missing = false;
+            try { Updater.Swap(stage, d, "a.exe"); } catch (FileNotFoundException) { missing = true; }
+            Check(missing && read("A.dll") == "old", "새 exe 가 없어졌으면 아무것도 바꾸지 않음");
+            File.Move(Path.Combine(d, "A.dll"), Path.Combine(d, "A.dll.yd_old"));   // DLL 만 바꾸고 꺼진 상태
+            File.WriteAllText(Path.Combine(d, "A.dll"), "new");
+            Updater.Recover(d);
+            Check(read("A.dll") == "old" && !File.Exists(Path.Combine(d, "A.dll.yd_old")), "교체하다 꺼지면 다음 시작 때 되돌림");
+            Updater.Unpack(good, stage, "a.exe");
             Updater.Swap(stage, d, "a.exe");
+            Updater.Recover(d);   // 다 바꾼 뒤에는 되돌리지 않는다
             Check(read("a.exe") == "new" && read("A.dll") == "new" && read("B.dll") == "new" && read("a.exe.yd_old") == "old" && read("settings.json") == "old", "교체, 개인 데이터는 그대로");
+            File.SetAttributes(Path.Combine(d, "a.exe.yd_old"), FileAttributes.ReadOnly);
+            Updater.Unpack(good, stage, "a.exe");
+            Updater.Swap(stage, d, "a.exe");
+            Check(read("a.exe.yd_old") == "new", "읽기 전용 옛 파일이 남아 있어도 교체");
+            File.WriteAllText(Path.Combine(d, "A.dll.yd_old"), "old");
+            Updater.Restore(d);
+            Check(read("a.exe") == "new" && read("A.dll") == "old" && Directory.GetFiles(d, "*.yd_old").Length == 0, "새 버전이 안 켜지면 모두 되돌림");
             Directory.Delete(d, true);
         }
 
@@ -304,6 +322,11 @@ namespace YDBrowser
                 f.Settings["save_history"] = false;
                 f.SaveTabs();
                 Check(saved() == null, "기록 저장을 끄면 탭도 저장하지 않음");
+                f.Settings["save_history"] = true;
+                using (new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read)) f.SaveTabs();
+                bool kept = saved() == null;
+                f.SaveTabs();
+                Check(kept && saved() != null, "저장에 실패한 탭은 다음에 다시 저장");
             }
             Directory.Delete(d, true);
         }

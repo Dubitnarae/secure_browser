@@ -169,9 +169,9 @@ namespace YDBrowser
         string startupNotice;
         bool dataLocked, settingsLocked;   // 시작할 때 못 읽은 파일은 이번 실행 동안 덮어쓰지 않는다
         readonly List<double> engineCrashes = new List<double>();
-        bool restarting, updating;
+        bool restarting, updating, clearing;
         public string UpdateStage;   // 창이 닫힌 뒤 바꿔 넣을 새 버전 폴더 (Program.Main 이 처리)
-        string savedTabs;
+        string savedTabs, saveError;
         readonly List<KeyValuePair<object, CoreWebView2DownloadOperation>> downloads = new List<KeyValuePair<object, CoreWebView2DownloadOperation>>();   // (시작한 웹 화면, 다운로드)
         bool plainWarned, inactiveCover, findActive;
         HashSet<string> detected = new HashSet<string>();
@@ -258,6 +258,7 @@ namespace YDBrowser
             Controls.Add(logSplit);
             Controls.Add(logPanel);
             Controls.Add(cover);
+            cover.Click += (s, e) => { if (captureCoverText != "") OpenSettings(); };   // 메뉴까지 가려져 설정을 열 길이 없다
             protectBand.Height = Ui.S(28);
             protectBand.Click += (s, e) => SetProtection(true);
             Controls.Add(protectBand);
@@ -339,8 +340,14 @@ namespace YDBrowser
             var data = new Dictionary<string, object> { { "bookmarks", bookmarks }, { "history", history }, { "session", session } };
             bool encrypted;
             try { encrypted = Core.DumpStore(dataFile, data); }
-            catch (IOException e) { AddLog("⚠️ 저장 실패: " + e.Message); return false; }
-            catch (UnauthorizedAccessException e) { AddLog("⚠️ 저장 실패: " + e.Message); return false; }
+            catch (Exception e)
+            {
+                if (!(e is IOException || e is UnauthorizedAccessException)) throw;
+                if (e.Message != saveError) AddLog("⚠️ 저장 실패: " + e.Message);   // 5초마다 다시 시도하므로 같은 실패는 한 번만 적는다
+                saveError = e.Message;
+                return false;
+            }
+            saveError = null;
             if (!encrypted && !plainWarned)
             {
                 plainWarned = true;
@@ -1016,7 +1023,9 @@ namespace YDBrowser
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             bool all = MessageBox.Show(this, "저장한 비밀번호, 자동 완성, 사이트 권한(카메라·마이크 등)도 삭제할까요?\n'아니요'를 누르면 그대로 남습니다.", "인터넷 사용 기록 삭제",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
-            await ClearData(all);
+            clearing = true;
+            try { await ClearData(all); }
+            finally { clearing = false; }
         }
 
         async Task ClearData(bool all)
@@ -1136,6 +1145,9 @@ namespace YDBrowser
         void OnDownloadStarting(object sender, CoreWebView2DownloadStartingEventArgs e)
         {
             string name = Path.GetFileName(e.ResultFilePath);
+            // 다운로드 주소로 연 빈 탭: 주소를 남겨 두면 탭을 복원할 때마다 다시 내려받는다
+            var from = tabs.FirstOrDefault(t => t.Core == sender);
+            if (from != null && from.Url == "about:blank") from.Pending = null;
             if (B("downloads"))
             {
                 AddLog("다운로드: " + name);
@@ -1155,10 +1167,12 @@ namespace YDBrowser
                 var d = x.Value;
                 try
                 {
-                    // 시작한 탭을 닫아도 다운로드는 계속되지만 상태가 더는 바뀌지 않는다 → 엔진이 아직 파일을 쓰고 있는지로 본다
-                    if (!tabs.Any(t => t.Core == x.Key)) return d.State == CoreWebView2DownloadState.InProgress && InUse(d.ResultFilePath);
-                    return d.State == CoreWebView2DownloadState.InProgress
+                    bool going = d.State == CoreWebView2DownloadState.InProgress
                         || (d.State == CoreWebView2DownloadState.Interrupted && d.InterruptReason == CoreWebView2DownloadInterruptReason.UserPaused);
+                    if (!going || tabs.Any(t => t.Core == x.Key)) return going;
+                    // 시작한 탭을 닫아도 다운로드는 계속되지만 상태가 더는 바뀌지 않는다 → 엔진이 아직 파일을 쓰고 있는지로 본다
+                    // 크기가 다 찼으면 끝난 파일을 다른 프로그램이 연 것 (전체 크기를 모르면 0 이라 진행 중으로 본다)
+                    return InUse(d.ResultFilePath) && (ulong)new FileInfo(d.ResultFilePath).Length != (d.TotalBytesToReceive ?? 0);
                 }
                 catch (Exception) { return false; }   // 웹 엔진이 꺼져 사라진 다운로드
             });
@@ -1529,7 +1543,7 @@ namespace YDBrowser
             if (gone.Count > 0) AddLog("녹화·원격 프로그램 종료 확인: " + string.Join(", ", gone));
             detected = new HashSet<string>(found);
             captureCoverText = action == "block" && found.Count > 0
-                ? "🔒 화면 녹화·원격 프로그램이 감지되어 화면을 가렸습니다.\n\n" + string.Join(", ", found) + "\n\n해당 프로그램을 종료하면 다시 표시됩니다."
+                ? "🔒 화면 녹화·원격 프로그램이 감지되어 화면을 가렸습니다.\n\n" + string.Join(", ", found) + "\n\n해당 프로그램을 종료하면 다시 표시됩니다.\n내가 쓰는 프로그램이면 이 화면을 눌러 설정에서 예외로 두세요."
                 : "";
             UpdateCover();
         }
@@ -1587,9 +1601,9 @@ namespace YDBrowser
             {
                 if (body.Length > 800) body = body.Substring(0, 800) + "…";
                 var answer = MessageBox.Show(this, "새 버전 " + tag + " 이(가) 나왔습니다. (현재 v" + App.Version + ")\n\n" + body + "\n\n" +
-                    (urls != null ? "지금 업데이트할까요?\n프로그램이 꺼졌다가 새 버전으로 다시 켜집니다. 웹 페이지에 쓰던 글은 사라지니 먼저 저장하세요." : "다운로드 페이지를 열까요?"),
-                    "새 버전이 있습니다", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (answer != DialogResult.Yes) return;
+                    (urls != null ? "지금 업데이트할까요?\n'확인'을 누르면 프로그램이 꺼졌다가 새 버전으로 다시 켜집니다. 웹 페이지에 쓰던 글은 사라지니 먼저 저장하세요." : "다운로드 페이지를 열까요?"),
+                    "새 버전이 있습니다", MessageBoxButtons.OKCancel, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2);   // 저절로 뜨는 창이라 글을 치던 키(Enter·Y)로 승낙되지 않게
+                if (answer != DialogResult.OK) return;
                 if (urls != null) InstallUpdate(urls, page);
                 else OpenReleasePage(page);
             }
@@ -1607,7 +1621,8 @@ namespace YDBrowser
             if (updating) return;
             updating = true;
             ShowMessage("새 버전을 내려받는 중입니다…", 60000);
-            try { UpdateStage = await Task.Run(() => Updater.Prepare(urls)); }
+            string stage;
+            try { stage = await Task.Run(() => Updater.Prepare(urls)); }
             catch (Exception ex)
             {
                 updating = false;
@@ -1619,6 +1634,12 @@ namespace YDBrowser
                 return;
             }
             AddLog("업데이트를 내려받음 - 다시 시작함");
+            while (!IsDisposed && (!CanFocus || clearing))   // 다른 창이 떠 있거나 기록을 지우는 중이면 끝날 때까지 기다린다
+            {
+                ShowMessage("열린 창을 닫으면 새 버전으로 다시 시작합니다.", 5000);
+                await Task.Delay(500);
+            }
+            UpdateStage = stage;
             Close();
             if (IsDisposed) return;
             UpdateStage = null;   // 다운로드가 남아 있어 닫기를 취소함
@@ -1646,17 +1667,17 @@ namespace YDBrowser
             if (tabs.Count == 0) return;   // 웹 엔진이 시작되기 전이면 지난번 탭을 지우지 않는다
             if (!B("save_history"))
             {
-                savedTabs = null;
-                if (session.Remove("tabs")) SaveData();
+                if (savedTabs == "") return;
+                session.Remove("tabs");
+                if (SaveData()) savedTabs = "";   // 실패하면 다음에 다시
                 return;
             }
             // 화면이 막 만들어져 아직 빈 주소이면 열려고 한 주소로
             var urls = tabs.Select(t => t.Url == "" || t.Url == "about:blank" ? t.Pending ?? "" : t.Url).Where(u => u != "").ToArray();
             string now = string.Join("\n", urls);
             if (now == savedTabs) return;
-            savedTabs = now;
             session["tabs"] = urls;
-            SaveData();
+            if (SaveData()) savedTabs = now;
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)

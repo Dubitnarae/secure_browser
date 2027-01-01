@@ -26,6 +26,11 @@ if ($v.Build -gt 0) { $ver += ".$($v.Build)" }
 $zip = "dist\YD_Browser_v$ver.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $out -DestinationPath $zip
+# the updater in v2.4+ refuses any other entry (Updater.Unpack) - a stray file would block every user's update
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+try { $bad = @($z.Entries | Where-Object { $_.FullName -notmatch '^YD_Browser[\\/]([\w.-]+\.(exe|dll|txt))?$' }) } finally { $z.Dispose() }
+if ($bad) { throw "zip entry not allowed by the updater: $($bad.FullName -join ', ')" }
 & .\verify_release.ps1 -Zip $zip -Base (Split-Path $out)   # stops if the zip is corrupted
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 "$hash  YD_Browser_v$ver.zip" | Set-Content -Path "$zip.sha256" -Encoding ASCII
