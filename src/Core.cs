@@ -179,7 +179,8 @@ namespace YDBrowser
         public static string HostOf(string url)
         {
             Uri u;
-            return HasScheme(url ?? "") && Uri.TryCreate(url, UriKind.Absolute, out u) ? u.Host.TrimEnd('.').ToLowerInvariant() : "";
+            var site = Regex.Match(url ?? "", "^[a-z]+://[^/?#]*", RegexOptions.IgnoreCase);   // 너무 긴 주소(65,519자)는 .NET 이 읽지 못하므로 앞부분만 본다
+            return HasScheme(url ?? "") && Uri.TryCreate(site.Success ? site.Value : url, UriKind.Absolute, out u) ? u.Host.TrimEnd('.').ToLowerInvariant() : "";
         }
 
         // ---------------------------------------------------------------- 암호화 안 된 사이트
@@ -201,6 +202,7 @@ namespace YDBrowser
         public static string PlainHttpHost(string url)
         {
             string host = HostOf(url);
+            if (host == "") host = Regex.Match(url, "^http:/*([^/?#]*)", RegexOptions.IgnoreCase).Groups[1].Value;   // .NET 은 못 읽어도 웹 엔진은 여는 이름(a!b.com)
             return url.StartsWith("http:", StringComparison.OrdinalIgnoreCase) && !IsInternalHost(host) ? host : "";
         }
 

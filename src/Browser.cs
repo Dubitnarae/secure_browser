@@ -32,6 +32,7 @@ namespace YDBrowser
         public Tab Mate;         // 화면 분할로 나란히 보는 탭 (서로 가리킨다)
         public bool Muted;       // 소리 끔 (웹 엔진이 죽어 화면을 새로 만들어도 이어진다)
         public bool AskFiles;    // 파일을 고르려 할 때 먼저 물어보는 중 (AI 사이트)
+        public bool AskingHttp, DeniedHttp;   // http 로 가도 되는지 묻는 중 / 마지막 답이 '취소' (페이지가 되풀이해 보내도 창이 끝없이 뜨지 않게)
         public readonly HashSet<string> Held = new HashSet<string>();   // 이동을 취소한 주소 (광고 틀, 묻고 있는 http). 취소해도 요청은 나가므로 BlockRequests 가 막는다
         public double LastUsed;  // 마지막으로 보였거나 소리·다운로드가 있던 때 (MainForm.clock 초)
 
@@ -153,12 +154,13 @@ namespace YDBrowser
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
         [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint what);
         [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h, int index);
+        [DllImport("user32.dll")] static extern int GetWindowTextLengthW(IntPtr h);
         [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
         static WinEventProc keepPip;   // 대리자가 GC 로 사라지지 않게
         static IntPtr pipHook;
 
         // 웹 엔진(pid)이 '화면 속 화면' 창을 띄우면 바로 숨기고 닫는다. 다른 프로세스의 창이라 캡처 방지를 걸 수 없다
-        // 권한·메뉴·목록 등 다른 창은 주인 창(owner)이 있고, 웹 화면은 자식 창이며 '항상 위'가 아니다. 웹 화면을 잘못 닫으면 웹 엔진이 꺼진다
+        // 권한·메뉴·목록 등 다른 창은 주인 창(owner)이 있고, 웹 알림은 제목이 비어 있으며, 웹 화면은 자식 창이고 '항상 위'가 아니다. 웹 화면을 잘못 닫으면 웹 엔진이 꺼진다
         public static void WatchPip(uint pid, Func<bool> block)
         {
             if (pipHook != IntPtr.Zero) UnhookWinEvent(pipHook);
@@ -167,7 +169,7 @@ namespace YDBrowser
                 if (obj != 0 || child != 0 || GetAncestor(h, 2) != h || GetWindow(h, 4) != IntPtr.Zero || (GetWindowLongW(h, -20) & 8) == 0) return;   // GA_ROOT, GW_OWNER, WS_EX_TOPMOST
                 var s = new StringBuilder(32);
                 GetClassNameW(h, s, s.Capacity);
-                if (s.ToString() != "Chrome_WidgetWin_1" || !block()) return;
+                if (s.ToString() != "Chrome_WidgetWin_1" || GetWindowTextLengthW(h) == 0 || !block()) return;
                 ShowWindowAsync(h, 0);
                 PostMessageW(h, 0x10, IntPtr.Zero, IntPtr.Zero);   // WM_CLOSE
             };
@@ -285,7 +287,7 @@ namespace YDBrowser
         bool dataLocked, settingsLocked;   // 시작할 때 못 읽은 파일은 이번 실행 동안 덮어쓰지 않는다
         readonly List<double> engineCrashes = new List<double>();
         bool restarting, updating, clearing;
-        bool locked, startPending, askingPaste, askingHttp;   // startPending: 잠긴 채 시작해서 아직 탭을 열지 않음
+        bool locked, startPending, askingPaste, askingHttp, askingFile;   // startPending: 잠긴 채 시작해서 아직 탭을 열지 않음
         int pinFails;
         uint pipPid;   // 화면 속 화면을 지켜보는 웹 엔진의 프로세스 번호
         readonly HashSet<string> httpAllowed = new HashSet<string>();   // 암호화 안 된 사이트 중 이번 실행 동안 열기로 한 곳
@@ -895,11 +897,18 @@ namespace YDBrowser
                 {
                     a.Cancel = true;
                     t.Held.Add(a.Uri.Split('#')[0]);
+                    if (t.AskingHttp || (t.DeniedHttp && !a.IsUserInitiated))
+                    {
+                        ShowMessage("🚫 암호화되지 않은 사이트로 이동하는 것을 막았습니다: " + host, 5000);
+                        return;
+                    }
+                    t.AskingHttp = true;
                     bool posted = a.RequestHeaders.Contains("Content-Type");   // 적은 내용을 보내는 이동은 다시 열어도 내용이 빠진다
                     string url = a.Uri;
                     BeginInvoke((Action)(() => AskHttp(t, url, host, posted)));
                     return;
                 }
+                if (a.IsUserInitiated) t.DeniedHttp = false;
                 OnLoadProgress(t, 15);
             };
             c.DOMContentLoaded += (s, a) => { if (B("file_warning") && Core.IsAiSite(t.Url)) c.ExecuteScriptAsync(DropScript); };
@@ -1256,9 +1265,10 @@ namespace YDBrowser
             strip.Invalidate();
         }
 
-        void RememberClosed(Tab t)
+        void RememberClosed(Tab t) { RememberClosed(t, t.Url); }
+
+        void RememberClosed(Tab t, string url)
         {
-            string url = t.Url;
             if (t.Private || url == "" || url == "about:blank") return;
             closedTabs.Add(url);
             if (closedTabs.Count > Core.ClosedTabsMax) closedTabs.RemoveAt(0);
@@ -1279,7 +1289,7 @@ namespace YDBrowser
             var m = new ProtectedMenu { Font = Ui.Font };
             m.Items.Add("오른쪽에 새 탭", null, (s, e) => NewTab(null, true, true, index + 1));
             m.Items.Add("URL 복사", null, (s, e) => { if (t.Url != "") Clipboard.SetText(t.Url); });
-            m.Items.Add("새로고침", null, (s, e) => { if (t.Core != null) t.Core.Reload(); });
+            m.Items.Add("새로고침", null, (s, e) => Reload(t));
             m.Items.Add(t.Pinned ? "탭 고정 해제" : "탭 고정", null, (s, e) => TogglePin(t)).Enabled = !t.Private;   // 시크릿 탭은 저장하지 않으므로 고정도 없다
             m.Items.Add(t.Mate != null ? "화면 분할 끝내기" : t == current ? "화면 분할 (새 탭과 나란히)" : "지금 탭과 나란히 보기", null, (s, e) => ToggleSplit(t));
             m.Items.Add("탭 복제", null, (s, e) => NewTab(t.Url, true, true, tabs.IndexOf(t) + 1, t.Private)).Enabled = t.Url != "" && t.Url != "about:blank";
@@ -1606,7 +1616,14 @@ namespace YDBrowser
         // ---------- 이동 ----------
         void GoBack() { if (current != null && current.Core != null && current.Core.CanGoBack) current.Core.GoBack(); }
         void GoForward() { if (current != null && current.Core != null && current.Core.CanGoForward) current.Core.GoForward(); }
-        void ReloadPage() { if (current != null && current.Core != null) current.Core.Reload(); }
+        void ReloadPage() { if (current != null) Reload(current); }
+
+        void Reload(Tab t)
+        {
+            if (t.Core == null) return;
+            if (t.Url == "about:blank" && t.Pending != null) Go(t, t.Pending);   // http 를 열지 않기로 한 고정 탭
+            else t.Core.Reload();
+        }
 
         // 불러오는 중이면 중지, 아니면 새로고침 (크롬의 ⟳ / ✕ 버튼)
         void ReloadOrStop()
@@ -1822,7 +1839,12 @@ namespace YDBrowser
             string path;
             using (var d = new SaveFileDialog { Title = "백업 파일을 저장할 곳", Filter = BackupFilter, FileName = "YD_Browser_백업_" + DateTime.Now.ToString("yyyy-MM-dd") + ".ydbackup" })
             {
-                if (d.ShowDialog(this) != DialogResult.OK || locked) return;   // 이 창은 잠글 때 닫지 못한다
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                if (locked)   // 이 창은 잠글 때 닫지 못한다
+                {
+                    WhenUnlocked(() => MessageBox.Show(this, "화면이 잠겨서 백업을 만들지 않았습니다. 다시 해 주세요.", "백업 만들기", MessageBoxButtons.OK, MessageBoxIcon.Warning));
+                    return;
+                }
                 path = d.FileName;
             }
             string error = SaveBackup(path, password);
@@ -2497,7 +2519,7 @@ namespace YDBrowser
         async void AskHttp(Tab t, string url, string host, bool posted)
         {
             while (askingHttp) await Task.Delay(200);   // 탭 여러 개가 함께 열릴 때 하나씩 묻는다
-            if (IsDisposed || !tabs.Contains(t) || t.Core == null) return;
+            if (IsDisposed || !tabs.Contains(t) || t.Core == null) { t.AskingHttp = false; return; }
             if (locked) { WhenUnlocked(() => AskHttp(t, url, host, posted)); return; }
             if (!httpAllowed.Contains(host))
             {
@@ -2510,15 +2532,25 @@ namespace YDBrowser
                 }
                 finally { askingHttp = false; }
                 if (locked) { WhenUnlocked(() => AskHttp(t, url, host, posted)); return; }   // 답한 것이 아니라 자동으로 잠기며 닫혔다
+                t.AskingHttp = false;
+                t.DeniedHttp = !ok;
                 if (!ok)
                 {
-                    if (!tabs.Contains(t) || (t.Url != "" && t.Url != "about:blank")) return;
+                    if (!tabs.Contains(t)) return;
+                    if (t == current && !omni.Box.Focused) ShowUrl(t.Url);   // 주소창에 친, 열지 않은 주소를 지운다
+                    if (t.Url != "" && t.Url != "about:blank" || t.Pinned) return;   // 고정 탭은 주소를 남겨 다음에 다시 묻는다
                     t.Pending = null;   // 빈 탭에 주소를 남겨 두면 다음에 탭을 복원할 때 또 묻는다
-                    if (t.Opener != null) CloseTab(tabs.IndexOf(t));   // 링크가 연 새 탭
+                    if (t.Opener != null)   // 링크가 연 새 탭
+                    {
+                        if (t == current && tabs.Contains(t.Opener)) Select(t.Opener);
+                        CloseTab(tabs.IndexOf(t));
+                    }
+                    else RememberClosed(t, url);
                     return;
                 }
                 httpAllowed.Add(host);
             }
+            t.AskingHttp = false;
             if (!tabs.Contains(t)) return;
             if (posted) ShowMessage("이 사이트를 허용했습니다. 페이지의 보내기 단추를 한 번 더 누르세요.", 7000);
             else Navigate(t, url);
@@ -2551,13 +2583,17 @@ namespace YDBrowser
         async void AskFile(Tab t, string json)
         {
             FollowFocus();   // 화면 분할에서 옆 화면의 단추를 막 눌렀을 때
-            if (locked || t != current) return;
+            if (locked || t != current || askingFile) return;
             string host = Core.HostOf(t.Url);
-            bool ok = MessageBox.Show(this, "AI 사이트(" + host + ")에 파일을 첨부하려고 합니다.\n\n파일 내용은 이 프로그램이 검사하지 못합니다. 회사 자료나 개인정보가 없는지 확인하세요.\n파일을 고를까요?",
-                "파일 첨부 경고", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK;
+            askingFile = true;
+            bool ok;
+            try { ok = MessageBox.Show(this, "AI 사이트(" + host + ")에 파일을 첨부하려고 합니다.\n\n파일 내용은 이 프로그램이 검사하지 못합니다. 회사 자료나 개인정보가 없는지 확인하세요.\n파일을 고를까요?",
+                "파일 첨부 경고", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK; }
+            finally { askingFile = false; }
             AddLog("⚠️ AI 사이트 파일 첨부 경고 (" + LogSite(t, host) + ") - " + (ok ? "계속" : "취소"));
             if (!ok || !tabs.Contains(t)) return;
             await InterceptFiles(t, false);
+            bool opened = false;
             try
             {
                 object node;
@@ -2567,14 +2603,15 @@ namespace YDBrowser
                     var found = (Dictionary<string, object>)Core.Js.DeserializeObject(await t.Core.CallDevToolsProtocolMethodAsync("DOM.resolveNode", "{\"backendNodeId\":" + node + "}"));
                     string id = (string)((Dictionary<string, object>)found["object"])["objectId"];
                     await t.Core.CallDevToolsProtocolMethodAsync("Runtime.callFunctionOn", Core.Js.Serialize(new Dictionary<string, object> { { "objectId", id }, { "functionDeclaration", "function(){this.click()}" }, { "userGesture", true } }));
-                }
-                else
-                {
-                    ShowMessage("파일 첨부 단추를 10초 안에 한 번 더 누르세요.", 10000);   // 단추 없이 여는 방식(showOpenFilePicker)은 다시 열어 줄 수 없다
-                    await Task.Delay(10000);
+                    opened = true;
                 }
             }
-            catch (Exception ex) { Core.LogError(ex); }   // 그새 페이지가 바뀜
+            catch (Exception ex) { Core.LogError(ex); }   // 묻는 동안 첨부 칸이 사라졌거나 페이지가 바뀜
+            if (!opened && tabs.Contains(t))
+            {
+                ShowMessage("파일 첨부 단추를 10초 안에 한 번 더 누르세요.", 10000);   // 단추 없이 여는 방식(showOpenFilePicker)도 다시 열어 줄 수 없다
+                await Task.Delay(10000);
+            }
             if (tabs.Contains(t) && t.AskFiles) await InterceptFiles(t, true);
         }
 

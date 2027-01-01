@@ -301,7 +301,7 @@ namespace YDBrowser
             Check(new[] { "http://localhost/", "http://127.0.0.1:8080/", "http://10.1.2.3/", "http://172.16.0.1/", "http://172.31.9.9/", "http://192.168.0.1/", "http://169.254.1.1/", "http://100.100.1.1/", "http://nas/", "http://Dubit-NAS:5000/",
                 "http://printer.local/", "http://a.home.arpa/", "http://[::1]/", "http://[fd00::1]/", "http://[fe80::1]/", "http://[::ffff:192.168.0.1]/", "http://3232235521/" }.All(u => Core.PlainHttpHost(u) == ""), "내부망 주소는 묻지 않음");
             Check(new[] { "http://example.com/", "HTTP://Example.com/", "http://172.15.0.1/", "http://172.32.0.1/", "http://192.169.0.1/", "http://11.0.0.1/", "http://100.128.0.1/", "http://8.8.8.8/", "http://local.example.com/", "http://notlocal.com/",
-                "http://[2001:db8::1]/", "http://[::ffff:8.8.8.8]/", "http://192.168.0.1.evil.com/", "http://nas@evil.com/" }.All(u => Core.PlainHttpHost(u) != ""), "밖의 http 주소는 물음");
+                "http://[2001:db8::1]/", "http://[::ffff:8.8.8.8]/", "http://192.168.0.1.evil.com/", "http://nas@evil.com/", "http://a!b.evil.com/", "http://evil.com/" + new string('a', 70000) }.All(u => Core.PlainHttpHost(u) != ""), "밖의 http 주소는 물음");
             Check(Core.PlainHttpHost("https://example.com/") == "" && Core.PlainHttpHost("about:blank") == "" && Core.PlainHttpHost("") == "" && Core.PlainHttpHost("http://Example.com./") == "example.com", "https 와 웹 주소가 아닌 것");
         }
 
