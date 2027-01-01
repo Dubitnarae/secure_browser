@@ -196,6 +196,15 @@ namespace YDBrowser
         }
 
         static HookProc keep;   // 대리자가 GC 로 사라지지 않게
+        static IntPtr keyHook;
+        [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+
+        // 프로그램을 끝내기 직전에 부른다. 끝나는 중에 감시 함수가 불리면 오류(c0020001)로 꺼진다
+        public static void StopWatching()
+        {
+            UnhookWinEvent(pipHook);
+            UnhookWindowsHookEx(keyHook);
+        }
 
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
         static bool f11Down;
@@ -233,7 +242,8 @@ namespace YDBrowser
                     }
                     return CallNextHookEx(IntPtr.Zero, n, wp, lp);
                 };
-                if (SetWindowsHookExW(13, keep, GetModuleHandleW(null), 0) == IntPtr.Zero) return;
+                keyHook = SetWindowsHookExW(13, keep, GetModuleHandleW(null), 0);
+                if (keyHook == IntPtr.Zero) return;
                 MSG m;
                 while (GetMessageW(out m, IntPtr.Zero, 0, 0) > 0) { }
             });
@@ -899,7 +909,7 @@ namespace YDBrowser
                     t.Held.Add(a.Uri.Split('#')[0]);
                     if (t.AskingHttp || (t.DeniedHttp && !a.IsUserInitiated))
                     {
-                        ShowMessage("🚫 암호화되지 않은 사이트로 이동하는 것을 막았습니다: " + host, 5000);
+                        ShowMessage("🚫 암호화되지 않은 사이트로 이동하는 것을 막았습니다: " + Core.ShortHost(host), 5000);
                         return;
                     }
                     t.AskingHttp = true;
@@ -933,11 +943,7 @@ namespace YDBrowser
             };
             c.NewWindowRequested += (s, a) => OnNewWindow(t, a);
             // 페이지가 스스로 닫는 창 (로그인 창 등). 이벤트 안에서 바로 없애지 않고 뒤로 미룬다
-            c.WindowCloseRequested += (s, a) => BeginInvoke((Action)(() =>
-            {
-                if (t == current && tabs.Contains(t.Opener)) Select(t.Opener);
-                CloseTab(tabs.IndexOf(t));
-            }));
+            c.WindowCloseRequested += (s, a) => BeginInvoke((Action)(() => CloseToOpener(t)));
             c.DownloadStarting += OnDownloadStarting;
             c.SaveAsUIShowing += (s, a) =>   // 페이지 저장(Ctrl+S, 우클릭)은 다운로드 이벤트를 거치지 않는다
             {
@@ -1248,6 +1254,13 @@ namespace YDBrowser
             CloseView(t);
         }
 
+        // 페이지가 연 탭을 닫고, 보고 있었으면 연 탭으로 돌아간다
+        void CloseToOpener(Tab t)
+        {
+            if (t == current && tabs.Contains(t.Opener)) Select(t.Opener);
+            CloseTab(tabs.IndexOf(t));
+        }
+
         // 탭을 닫고, 나중에 다시 열 수 있게 주소를 기억한다
         void CloseView(Tab t)
         {
@@ -1265,7 +1278,7 @@ namespace YDBrowser
             strip.Invalidate();
         }
 
-        void RememberClosed(Tab t) { RememberClosed(t, t.Url); }
+        void RememberClosed(Tab t) { RememberClosed(t, Address(t)); }
 
         void RememberClosed(Tab t, string url)
         {
@@ -1630,7 +1643,7 @@ namespace YDBrowser
         {
             if (current == null || current.Core == null) return;
             if (current.Loading) current.Core.Stop();
-            else current.Core.Reload();
+            else Reload(current);
         }
 
         void PrintPage() { if (current != null && current.Core != null) current.Core.ShowPrintUI(CoreWebView2PrintDialogKind.Browser); }
@@ -2527,7 +2540,7 @@ namespace YDBrowser
                 bool ok;
                 try
                 {
-                    ok = MessageBox.Show(this, "암호화되지 않은 사이트입니다. (http)\n\n" + host + "\n\n주고받는 내용을 중간에서 보거나 바꿀 수 있습니다. 비밀번호나 개인정보는 입력하지 마세요.\n그래도 열까요? (열면 프로그램을 끌 때까지 이 사이트는 다시 묻지 않습니다)",
+                    ok = MessageBox.Show(this, "암호화되지 않은 사이트입니다. (http)\n\n" + Core.ShortHost(host) + "\n\n주고받는 내용을 중간에서 보거나 바꿀 수 있습니다. 비밀번호나 개인정보는 입력하지 마세요.\n그래도 열까요? (열면 프로그램을 끌 때까지 이 사이트는 다시 묻지 않습니다)",
                         "연결 경고", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK;
                 }
                 finally { askingHttp = false; }
@@ -2538,13 +2551,9 @@ namespace YDBrowser
                 {
                     if (!tabs.Contains(t)) return;
                     if (t == current && !omni.Box.Focused) ShowUrl(t.Url);   // 주소창에 친, 열지 않은 주소를 지운다
-                    if (t.Url != "" && t.Url != "about:blank" || t.Pinned) return;   // 고정 탭은 주소를 남겨 다음에 다시 묻는다
+                    if (!IsBlank(t) || t.Pinned) return;   // 고정 탭은 주소를 남겨 다음에 다시 묻는다
                     t.Pending = null;   // 빈 탭에 주소를 남겨 두면 다음에 탭을 복원할 때 또 묻는다
-                    if (t.Opener != null)   // 링크가 연 새 탭
-                    {
-                        if (t == current && tabs.Contains(t.Opener)) Select(t.Opener);
-                        CloseTab(tabs.IndexOf(t));
-                    }
+                    if (t.Opener != null) CloseToOpener(t);   // 링크가 연 새 탭
                     else RememberClosed(t, url);
                     return;
                 }
@@ -2552,7 +2561,11 @@ namespace YDBrowser
             }
             t.AskingHttp = false;
             if (!tabs.Contains(t)) return;
-            if (posted) ShowMessage("이 사이트를 허용했습니다. 페이지의 보내기 단추를 한 번 더 누르세요.", 7000);
+            if (posted)
+            {
+                if (t.Opener != null && IsBlank(t)) CloseToOpener(t);   // 보내기 단추는 이 탭을 연 페이지에 있다
+                ShowMessage("이 사이트를 허용했습니다. 페이지의 보내기 단추를 한 번 더 누르세요.", 7000);
+            }
             else Navigate(t, url);
         }
 
@@ -2792,6 +2805,11 @@ namespace YDBrowser
             if (a[4] == 1) WindowState = FormWindowState.Maximized;
         }
 
+        static bool IsBlank(Tab t) { return t.Url == "" || t.Url == "about:blank"; }
+
+        // 화면이 막 만들어져 아직 빈 주소이면 열려고 한 주소로
+        static string Address(Tab t) { return IsBlank(t) ? t.Pending ?? "" : t.Url; }
+
         // 열린 탭이 바뀌었으면 저장한다 (강제로 꺼져도 마지막 탭이 남게 주기적으로 부른다)
         public void SaveTabs()
         {
@@ -2804,10 +2822,8 @@ namespace YDBrowser
                 if (SaveData()) savedTabs = "";   // 실패하면 다음에 다시
                 return;
             }
-            // 화면이 막 만들어져 아직 빈 주소이면 열려고 한 주소로
-            Func<Tab, string> address = t => t.Url == "" || t.Url == "about:blank" ? t.Pending ?? "" : t.Url;
-            var keep = tabs.Where(t => !t.Private && address(t) != "").ToList();
-            var urls = keep.Select(address).ToArray();
+            var keep = tabs.Where(t => !t.Private && Address(t) != "").ToList();
+            var urls = keep.Select(Address).ToArray();
             int pinned = keep.Count(t => t.Pinned);   // 고정 탭은 늘 맨 앞에 있어 개수만 적는다
             string now = pinned + "\n" + string.Join("\n", urls);
             if (now == savedTabs) return;

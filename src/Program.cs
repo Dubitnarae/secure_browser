@@ -72,6 +72,7 @@ namespace YDBrowser
             Updater.Cleanup();
             var form = new MainForm();
             Application.Run(form);
+            Native.StopWatching();
             if (form.UpdateStage != null) Updater.Finish(form.UpdateStage, mutex);
             GC.KeepAlive(mutex);
             return 0;
@@ -302,7 +303,8 @@ namespace YDBrowser
                 "http://printer.local/", "http://a.home.arpa/", "http://[::1]/", "http://[fd00::1]/", "http://[fe80::1]/", "http://[::ffff:192.168.0.1]/", "http://3232235521/" }.All(u => Core.PlainHttpHost(u) == ""), "내부망 주소는 묻지 않음");
             Check(new[] { "http://example.com/", "HTTP://Example.com/", "http://172.15.0.1/", "http://172.32.0.1/", "http://192.169.0.1/", "http://11.0.0.1/", "http://100.128.0.1/", "http://8.8.8.8/", "http://local.example.com/", "http://notlocal.com/",
                 "http://[2001:db8::1]/", "http://[::ffff:8.8.8.8]/", "http://192.168.0.1.evil.com/", "http://nas@evil.com/", "http://a!b.evil.com/", "http://evil.com/" + new string('a', 70000) }.All(u => Core.PlainHttpHost(u) != ""), "밖의 http 주소는 물음");
-            Check(Core.PlainHttpHost("https://example.com/") == "" && Core.PlainHttpHost("about:blank") == "" && Core.PlainHttpHost("") == "" && Core.PlainHttpHost("http://Example.com./") == "example.com", "https 와 웹 주소가 아닌 것");
+            Check(Core.PlainHttpHost("https://example.com/") == "" && Core.PlainHttpHost("about:blank") == "" && Core.PlainHttpHost("") == "" && Core.PlainHttpHost("http://Example.com./") == "example.com"
+                && Core.PlainHttpHost("http://www.naver.com@a!b.evil.com/") == "a!b.evil.com" && Core.PlainHttpHost("http://" + new string('a', 70000) + "@[2001:db8::1]/") != "", "https 와 웹 주소가 아닌 것");
         }
 
         static byte[] Zip(params string[] names)
@@ -420,8 +422,8 @@ namespace YDBrowser
             Check(refused && !Core.IsBackup(new byte[0]) && !Core.IsBackup(Encoding.ASCII.GetBytes("YDBK1")) && !Core.IsBackup(new byte[200]), "바뀌거나 깨진 파일은 열리지 않음");
             var s = Core.DefaultSettings();
             Check(Core.NotInBackup.All(s.ContainsKey), "백업에서 빼는 설정 이름");
-            Core.MergeSettings(s, new Dictionary<string, object> { { "theme", "pink" }, { "downloads", false }, { "save_history", "no" }, { "unknown", 1 } });
-            Check((string)s["theme"] == "auto" && !(bool)s["downloads"] && (bool)s["save_history"] && !s.ContainsKey("unknown"), "백업 설정의 잘못된 값은 쓰지 않음");
+            Core.MergeSettings(s, new Dictionary<string, object> { { "theme", "pink" }, { "home_url", "javascript:alert(1)" }, { "downloads", false }, { "save_history", "no" }, { "unknown", 1 } });
+            Check((string)s["theme"] == "auto" && (string)s["home_url"] == "https://www.google.com" && !(bool)s["downloads"] && (bool)s["save_history"] && !s.ContainsKey("unknown"), "백업 설정의 잘못된 값은 쓰지 않음");
         }
 
         static void Ads()

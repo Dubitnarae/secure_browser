@@ -110,6 +110,7 @@ namespace YDBrowser
                 object v;
                 if (data.TryGetValue(key, out v) && v != null && v.GetType() == s[key].GetType()) s[key] = v;
             }
+            if (!HasScheme((string)s["home_url"]) && (string)s["home_url"] != "about:blank") s["home_url"] = "https://www.google.com";   // 남이 준 백업의 javascript: 같은 주소
             if (!SearchEngines.ContainsKey((string)s["search_engine"])) s["search_engine"] = "google";
             if (!CaptureActions.ContainsKey((string)s["capture_tool_action"])) s["capture_tool_action"] = "warn";
             if (!StartModes.ContainsKey((string)s["start_mode"])) s["start_mode"] = "home";
@@ -198,9 +199,13 @@ namespace YDBrowser
             return b[0] == 10 || b[0] == 127 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254) || (b[0] == 100 && b[1] >= 64 && b[1] < 128);   // 100.64: VPN(Tailscale 등)
         }
 
+        // 창에 보여 줄 이름. 너무 길면 진짜 도메인이 있는 뒤쪽만
+        public static string ShortHost(string host) { return host.Length > 100 ? "…" + host.Substring(host.Length - 100) : host; }
+
         // 열기 전에 물어볼 주소면 그 호스트, 아니면 빈 글자
         public static string PlainHttpHost(string url)
         {
+            url = Regex.Replace(url, "^(http:/*)[^/?#]*@", "$1", RegexOptions.IgnoreCase);   // http://은행.com@나쁜사이트.com 처럼 앞에 적은 이름에 속지 않게
             string host = HostOf(url);
             if (host == "") host = Regex.Match(url, "^http:/*([^/?#]*)", RegexOptions.IgnoreCase).Groups[1].Value;   // .NET 은 못 읽어도 웹 엔진은 여는 이름(a!b.com)
             return url.StartsWith("http:", StringComparison.OrdinalIgnoreCase) && !IsInternalHost(host) ? host : "";
