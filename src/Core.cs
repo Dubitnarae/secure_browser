@@ -51,7 +51,7 @@ namespace YDBrowser
                 // downloads: v2.2 까지의 allow_downloads(기본 false 가 저장돼 있음)를 이어받지 않으려고 이름을 바꿨다
                 { "downloads", true }, { "permissions_reset", false }, { "save_history", true }, { "capture_tool_action", "warn" },
                 { "blur_on_inactive", false }, { "show_bookmark_bar", true }, { "check_updates", true },
-                { "last_update_check", "" },
+                { "last_update_check", "" }, { "capture_tool_allow", new object[0] },   // 감지해도 알리지 않을 프로그램 이름들
             };
         }
 
@@ -93,7 +93,7 @@ namespace YDBrowser
         }
 
         // 잠깐 잠긴 파일은 1초까지 다시 읽어 본다
-        static T Retry<T>(Func<T> read)
+        public static T Retry<T>(Func<T> read)
         {
             for (int i = 0; ; i++)
             {
@@ -214,6 +214,10 @@ namespace YDBrowser
             { "rustdesk.exe", "RustDesk" }, { "parsecd.exe", "Parsec" }, { "vncviewer.exe", "VNC" }, { "tvnserver.exe", "VNC" },
             { "winvnc.exe", "VNC" }, { "remoting_host.exe", "Chrome 원격 데스크톱" },
         };
+        const string RemoteSession = "원격 데스크톱 세션";
+
+        // 설정의 감지 예외 목록에 보여 줄 이름 전부
+        public static string[] CaptureLabels { get { return CaptureTools.Values.Distinct().Concat(new[] { RemoteSession }).ToArray(); } }
 
         [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
 
@@ -236,7 +240,7 @@ namespace YDBrowser
                     string label;
                     if (CaptureTools.TryGetValue(n, out label)) found.Add(label);
                 }
-                if (GetSystemMetrics(0x1000) != 0) found.Add("원격 데스크톱 세션");   // SM_REMOTESESSION
+                if (GetSystemMetrics(0x1000) != 0) found.Add(RemoteSession);   // SM_REMOTESESSION
             }
             catch (Exception) { return new List<string>(); }   // 감지 실패는 감지 안 된 것으로 (파이썬판과 같음)
             return found.ToList();

@@ -14,6 +14,10 @@ security.log.*
 error.log
 WebView2Data/
 
+# 자동 업데이트 도중 생기는 파일
+update_new/
+*.yd_old
+
 # 참고용 외부 프로그램 (재배포 금지)
 원프로그램/
 

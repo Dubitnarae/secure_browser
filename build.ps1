@@ -10,7 +10,7 @@ $out = "dist\YD_Browser"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
 & $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ /win32icon:icon.ico /out:$out\YD_Browser.exe `
-  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll `
+  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /r:System.Security.dll /r:System.IO.Compression.dll `
   /r:lib\Microsoft.Web.WebView2.Core.dll /r:lib\Microsoft.Web.WebView2.WinForms.dll src\*.cs
 if ($LASTEXITCODE -ne 0) { throw "compile failed" }
 Copy-Item lib\Microsoft.Web.WebView2.Core.dll, lib\Microsoft.Web.WebView2.WinForms.dll, lib\WebView2Loader.dll, lib\WebView2_LICENSE.txt $out

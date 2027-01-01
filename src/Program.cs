@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -17,8 +18,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.3.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.3.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.4.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.4.0.0")]
 
 namespace YDBrowser
 {
@@ -68,7 +69,10 @@ namespace YDBrowser
                 if (!ShowRunning()) MessageBox.Show(App.Name + "가 이미 실행 중입니다.", App.Name);
                 return 0;
             }
-            Application.Run(new MainForm());
+            Updater.Cleanup();
+            var form = new MainForm();
+            Application.Run(form);
+            if (form.UpdateStage != null) Updater.Finish(form.UpdateStage, mutex);
             GC.KeepAlive(mutex);
             return 0;
         }
@@ -139,7 +143,7 @@ namespace YDBrowser
             var tests = new Dictionary<string, Action>
             {
                 { "주소창 입력 해석", Resolve }, { "버전·연결 표시", VersionsAndIcon }, { "암호화 저장", Store }, { "잠긴 파일", LockedFiles },
-                { "설정 검사", SettingsCheck }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan },
+                { "설정 검사", SettingsCheck }, { "자동 업데이트", Update }, { "탭 저장", Tabs }, { "로그 교체", Rotate }, { "프로그램 감지", ProcessScan },
                 { "웹 엔진", Engine }, { "화면·단축키", Window },
             };
             foreach (var t in tests)
@@ -177,7 +181,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.3", "버전 표기 " + App.Version);
+            Check(App.Version == "2.4", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -236,10 +240,11 @@ namespace YDBrowser
         {
             string d = TempDir(), p = Path.Combine(d, "s.json");
             var s = Core.DefaultSettings();
-            s["search_engine"] = "zzz"; s["downloads"] = false; s["save_history"] = "yes";
+            s["search_engine"] = "zzz"; s["downloads"] = false; s["save_history"] = "yes"; s["capture_tool_allow"] = new object[] { "VNC" };
             Core.SaveSettings(p, s);
             var l = Core.LoadSettings(p);
             Check((string)l["search_engine"] == "google" && !(bool)l["downloads"] && (bool)l["save_history"], "잘못된 값은 기본값");
+            Check(((object[])l["capture_tool_allow"]).SequenceEqual(new object[] { "VNC" }), "감지 예외 저장");
             var none = Core.LoadSettings(Path.Combine(d, "none.json"));
             Check(Core.Js.Serialize(none) == Core.Js.Serialize(Core.DefaultSettings()), "파일 없으면 기본값");
             // 파이썬판이 쓴 settings.json (들여쓰기·한글)
@@ -247,6 +252,59 @@ namespace YDBrowser
             l = Core.LoadSettings(p);
             Check((string)l["home_url"] == "https://www.naver.com" && (string)l["start_mode"] == "last" && (bool)l["blur_on_inactive"], "파이썬판 설정 읽기");
             Check((bool)l["downloads"], "예전 다운로드 차단 기본값은 이어받지 않음");
+            Directory.Delete(d, true);
+        }
+
+        static byte[] Zip(params string[] names)
+        {
+            var ms = new MemoryStream();
+            using (var z = new ZipArchive(ms, ZipArchiveMode.Create))
+                foreach (string n in names)
+                    using (var w = new StreamWriter(z.CreateEntry(n).Open())) w.Write("new");
+            return ms.ToArray();
+        }
+
+        static void Update()
+        {
+            string d = TempDir(), stage = Path.Combine(d, "stage");
+            Func<string, string> read = n => File.ReadAllText(Path.Combine(d, n));
+            Func<byte[], bool> refused = z => { try { Updater.Unpack(z, stage, "a.exe"); return false; } catch (InvalidDataException) { return true; } };
+            byte[] good = Zip("YD_Browser\\YD_Browser.exe", "YD_Browser\\A.dll", "YD_Browser/B.dll");
+            string sha;
+            using (var h = SHA256.Create()) sha = BitConverter.ToString(h.ComputeHash(good)).Replace("-", "");
+            Check(Updater.Verified(good, sha + "  x.zip\r\n") && !Updater.Verified(new byte[1], sha) && !Updater.Verified(good, ""), "SHA256 대조");
+            Check(refused(Zip("YD_Browser/YD_Browser.exe", "YD_Browser/../x.exe")) && refused(Zip("YD_Browser/YD_Browser.exe", "YD_Browser/settings.json"))
+                && refused(Zip("YD_Browser/A.dll")), "구성이 다른 zip 은 거부");
+            var rel = (Dictionary<string, object>)Core.Js.DeserializeObject("{\"assets\":[{\"name\":\"YD_Browser_v9.1.zip\",\"browser_download_url\":\"u1\"},{\"name\":\"YD_Browser_v9.1.zip.sha256\",\"browser_download_url\":\"u2\"}]}");
+            Check(Updater.AssetUrls(rel, "v9.1").SequenceEqual(new[] { "u1", "u2" }) && Updater.AssetUrls(rel, "v9.2") == null, "릴리스 파일 찾기");
+
+            foreach (string n in new[] { "a.exe", "A.dll", "settings.json" }) File.WriteAllText(Path.Combine(d, n), "old");
+            Updater.Unpack(good, stage, "a.exe");
+            using (new FileStream(Path.Combine(d, "a.exe"), FileMode.Open, FileAccess.Read, FileShare.None))   // exe 가 마지막이라 DLL 은 이미 바뀐 상태에서 실패
+            {
+                bool threw = false;
+                try { Updater.Swap(stage, d, "a.exe"); } catch (IOException) { threw = true; }
+                Check(threw && read("A.dll") == "old" && !File.Exists(Path.Combine(d, "B.dll")), "실패하면 옛 파일로 되돌림");
+            }
+            Updater.Unpack(good, stage, "a.exe");
+            Updater.Swap(stage, d, "a.exe");
+            Check(read("a.exe") == "new" && read("A.dll") == "new" && read("B.dll") == "new" && read("a.exe.yd_old") == "old" && read("settings.json") == "old", "교체, 개인 데이터는 그대로");
+            Directory.Delete(d, true);
+        }
+
+        static void Tabs()
+        {
+            string d = TempDir(), p = Path.Combine(d, "browser_data.json");
+            Func<object> saved = () => { object v; ((Dictionary<string, object>)Core.LoadStore(p)["session"]).TryGetValue("tabs", out v); return v; };
+            using (var f = new MainForm(d))
+            {
+                f.TabList.Add(new Tab { Pending = "https://a.com/" });
+                f.SaveTabs();
+                Check(((object[])saved()).SequenceEqual(new object[] { "https://a.com/" }), "열린 탭 저장");
+                f.Settings["save_history"] = false;
+                f.SaveTabs();
+                Check(saved() == null, "기록 저장을 끄면 탭도 저장하지 않음");
+            }
             Directory.Delete(d, true);
         }
 
@@ -266,7 +324,7 @@ namespace YDBrowser
         static void ProcessScan()
         {
             Check(Core.RunningProcessNames().Count > 5, "프로세스 목록");
-            Check(Core.FindCaptureTools() != null, "감지 목록");
+            Check(Core.FindCaptureTools() != null && Core.CaptureLabels.Contains("Chrome 원격 데스크톱") && Core.CaptureLabels.Distinct().Count() == Core.CaptureLabels.Length, "감지 목록");
         }
 
         static void Engine()
@@ -289,7 +347,8 @@ namespace YDBrowser
                 var h = f.Handle;
                 Check(f.HasShortcut(Keys.Control | Keys.T) && f.HasShortcut(Keys.Control | Keys.Shift | Keys.T) && f.HasShortcut(Keys.F5)
                     && f.HasShortcut(Keys.Control | Keys.D9) && f.HasShortcut(Keys.Alt | Keys.Left), "단축키 연결");
-                Check(f.HasShortcut(Keys.Control | Keys.S) && f.HasShortcut(Keys.Control | Keys.P) && f.HasShortcut(Keys.Control | Keys.U), "저장·인쇄·소스 보기");
+                Check(f.HasShortcut(Keys.Control | Keys.S) && f.HasShortcut(Keys.Control | Keys.P) && f.HasShortcut(Keys.Control | Keys.U)
+                    && f.HasShortcut(Keys.Control | Keys.J), "저장·인쇄·소스 보기·다운로드 목록");
                 uint a;
                 Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a != 0, "캡처 방지 적용");
                 Native.ProtectOn = false;

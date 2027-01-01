@@ -6,7 +6,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -170,7 +169,10 @@ namespace YDBrowser
         string startupNotice;
         bool dataLocked, settingsLocked;   // 시작할 때 못 읽은 파일은 이번 실행 동안 덮어쓰지 않는다
         readonly List<double> engineCrashes = new List<double>();
-        bool restarting;
+        bool restarting, updating;
+        public string UpdateStage;   // 창이 닫힌 뒤 바꿔 넣을 새 버전 폴더 (Program.Main 이 처리)
+        string savedTabs;
+        readonly List<KeyValuePair<object, CoreWebView2DownloadOperation>> downloads = new List<KeyValuePair<object, CoreWebView2DownloadOperation>>();   // (시작한 웹 화면, 다운로드)
         bool plainWarned, inactiveCover, findActive;
         HashSet<string> detected = new HashSet<string>();
         string captureCoverText = "";
@@ -405,6 +407,7 @@ namespace YDBrowser
             bmBarItem.Checked = B("show_bookmark_bar");
             add("방문 기록", "Ctrl+H", ShowHistory);
             add("닫은 탭 다시 열기", "Ctrl+Shift+T", ReopenClosedTab);
+            add("다운로드 목록", "Ctrl+J", ShowDownloads);
             add("인터넷 사용 기록 삭제…", "Ctrl+Shift+Del", ClearBrowsingData);
             m.Items.Add(new ToolStripSeparator());
             add("페이지에서 찾기", "Ctrl+F", ShowFindBar);
@@ -612,7 +615,7 @@ namespace YDBrowser
                 if (Native.OurWindowInFront()) BeginInvoke((Action)OnCaptureKey);
             }, Handle, () => BeginInvoke((Action)ToggleFullscreen));
             var timer = new System.Windows.Forms.Timer { Interval = Core.CaptureCheckMs };
-            timer.Tick += (s, ev) => CheckCaptureTools();
+            timer.Tick += (s, ev) => { CheckCaptureTools(); SaveTabs(); };
             timer.Start();
             CheckCaptureTools();
             if (B("check_updates") && S("last_update_check") != DateTime.Now.ToString("yyyy-MM-dd"))
@@ -1136,11 +1139,42 @@ namespace YDBrowser
             if (B("downloads"))
             {
                 AddLog("다운로드: " + name);
+                downloads.Add(new KeyValuePair<object, CoreWebView2DownloadOperation>(sender, e.DownloadOperation));
                 return;
             }
             e.Cancel = true;
             AddLog("⚠️ 다운로드 차단: " + name);
             ShowMessage("🚫 다운로드가 차단되었습니다: " + name, 5000);
+        }
+
+        // 아직 끝나지 않은 다운로드 수 (사용자가 일시 중지한 것 포함)
+        int ActiveDownloads()
+        {
+            return downloads.Count(x =>
+            {
+                var d = x.Value;
+                try
+                {
+                    // 시작한 탭을 닫아도 다운로드는 계속되지만 상태가 더는 바뀌지 않는다 → 엔진이 아직 파일을 쓰고 있는지로 본다
+                    if (!tabs.Any(t => t.Core == x.Key)) return d.State == CoreWebView2DownloadState.InProgress && InUse(d.ResultFilePath);
+                    return d.State == CoreWebView2DownloadState.InProgress
+                        || (d.State == CoreWebView2DownloadState.Interrupted && d.InterruptReason == CoreWebView2DownloadInterruptReason.UserPaused);
+                }
+                catch (Exception) { return false; }   // 웹 엔진이 꺼져 사라진 다운로드
+            });
+        }
+
+        static bool InUse(string path)
+        {
+            try { using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)) return false; }
+            catch (Exception e) { return Core.IsLocked(e); }
+        }
+
+        void ShowDownloads()
+        {
+            if (current == null || current.Core == null) return;
+            if (current.Core.IsDefaultDownloadDialogOpen) current.Core.CloseDefaultDownloadDialog();
+            else current.Core.OpenDefaultDownloadDialog();
         }
 
         // ---------- 이동 ----------
@@ -1481,15 +1515,16 @@ namespace YDBrowser
         void CheckCaptureTools()
         {
             string action = S("capture_tool_action");
-            var found = action != "off" ? Core.FindCaptureTools() : new List<string>();
+            var running = action != "off" ? Core.FindCaptureTools() : new List<string>();
+            var found = running.Except(((object[])Settings["capture_tool_allow"]).OfType<string>()).ToList();   // 설정에서 예외로 둔 것은 조용히 넘긴다
             var neu = found.Where(f => !detected.Contains(f)).OrderBy(f => f, StringComparer.Ordinal).ToList();
-            var gone = detected.Where(f => !found.Contains(f)).OrderBy(f => f, StringComparer.Ordinal).ToList();
+            var gone = detected.Where(f => !running.Contains(f)).OrderBy(f => f, StringComparer.Ordinal).ToList();
             if (neu.Count > 0)
             {
                 string names = string.Join(", ", neu);
                 AddLog("⚠️ 녹화·원격 프로그램 감지: " + names);
                 if (!logPanel.Visible) ToggleLogWindow();
-                FlashAlert("🚨 녹화·원격 프로그램이 실행 중입니다: " + names, 10000);
+                FlashAlert("🚨 녹화·원격 프로그램이 실행 중입니다: " + names + "  (내가 쓰는 프로그램이면 설정에서 예외로 둘 수 있습니다)", 10000);
             }
             if (gone.Count > 0) AddLog("녹화·원격 프로그램 종료 확인: " + string.Join(", ", gone));
             detected = new HashSet<string>(found);
@@ -1522,30 +1557,24 @@ namespace YDBrowser
             if (on) cover.BringToFront();
         }
 
-        // ---------- 업데이트 확인 (알림만, 다운로드는 기본 브라우저로) ----------
+        // ---------- 업데이트 ----------
         public void CheckForUpdates(bool manual)
         {
-            Task.Run(() =>
-            {
-                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;   // TLS 1.2
-                using (var wc = new WebClient { Encoding = Encoding.UTF8 })
-                {
-                    wc.Headers[HttpRequestHeader.UserAgent] = "YD-Browser";
-                    wc.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
-                    return wc.DownloadString("https://api.github.com/repos/" + App.Repo + "/releases/latest");
-                }
-            }).ContinueWith(r => OnUpdateReply(r, manual), TaskScheduler.FromCurrentSynchronizationContext());
+            if (updating) return;
+            Task.Run(() => Updater.LatestJson()).ContinueWith(r => OnUpdateReply(r, manual), TaskScheduler.FromCurrentSynchronizationContext());
         }
 
         void OnUpdateReply(Task<string> r, bool manual)
         {
             string tag, page, body;
+            string[] urls;
             try
             {
                 if (r.IsFaulted) throw r.Exception.InnerException;
                 var info = (Dictionary<string, object>)Core.Js.DeserializeObject(r.Result);
                 Func<string, string> get = k => { object v; return info.TryGetValue(k, out v) && v != null ? v.ToString() : ""; };
                 tag = get("tag_name"); page = get("html_url"); body = get("body").Trim();
+                urls = Updater.AssetUrls(info, tag);
             }
             catch (Exception)
             {
@@ -1557,12 +1586,44 @@ namespace YDBrowser
             if (Core.IsNewer(tag, App.Version))
             {
                 if (body.Length > 800) body = body.Substring(0, 800) + "…";
-                var answer = MessageBox.Show(this, "새 버전 " + tag + " 이(가) 나왔습니다. (현재 v" + App.Version + ")\n\n" + body +
-                    "\n\n다운로드 페이지를 열까요?", "새 버전이 있습니다", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (answer == DialogResult.Yes && page.StartsWith("https://github.com/"))
-                    Process.Start(new ProcessStartInfo(page) { UseShellExecute = true });   // 다운로드는 이 브라우저가 아닌 기본 브라우저로
+                var answer = MessageBox.Show(this, "새 버전 " + tag + " 이(가) 나왔습니다. (현재 v" + App.Version + ")\n\n" + body + "\n\n" +
+                    (urls != null ? "지금 업데이트할까요?\n프로그램이 꺼졌다가 새 버전으로 다시 켜집니다. 웹 페이지에 쓰던 글은 사라지니 먼저 저장하세요." : "다운로드 페이지를 열까요?"),
+                    "새 버전이 있습니다", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (answer != DialogResult.Yes) return;
+                if (urls != null) InstallUpdate(urls, page);
+                else OpenReleasePage(page);
             }
             else if (manual) MessageBox.Show(this, "최신 버전입니다. (v" + App.Version + ")", "업데이트 확인");
+        }
+
+        // 릴리스 페이지는 이 브라우저가 아닌 기본 브라우저로
+        static void OpenReleasePage(string page)
+        {
+            if (page.StartsWith("https://github.com/")) Process.Start(new ProcessStartInfo(page) { UseShellExecute = true });
+        }
+
+        async void InstallUpdate(string[] urls, string page)
+        {
+            if (updating) return;
+            updating = true;
+            ShowMessage("새 버전을 내려받는 중입니다…", 60000);
+            try { UpdateStage = await Task.Run(() => Updater.Prepare(urls)); }
+            catch (Exception ex)
+            {
+                updating = false;
+                Core.LogError(ex);
+                AddLog("⚠️ 업데이트 실패: " + ex.Message);
+                ShowMessage("업데이트하지 못했습니다.", 5000);
+                if (MessageBox.Show(this, "업데이트하지 못했습니다. 지금 버전은 그대로 쓸 수 있습니다.\n\n" + ex.Message + "\n\n다운로드 페이지를 열까요?", App.Name,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) OpenReleasePage(page);
+                return;
+            }
+            AddLog("업데이트를 내려받음 - 다시 시작함");
+            Close();
+            if (IsDisposed) return;
+            UpdateStage = null;   // 다운로드가 남아 있어 닫기를 취소함
+            updating = false;
+            ShowMessage("업데이트를 취소했습니다.", 5000);
         }
 
         // ---------- 창 상태 ----------
@@ -1579,13 +1640,39 @@ namespace YDBrowser
             if (a[4] == 1) WindowState = FormWindowState.Maximized;
         }
 
+        // 열린 탭이 바뀌었으면 저장한다 (강제로 꺼져도 마지막 탭이 남게 주기적으로 부른다)
+        public void SaveTabs()
+        {
+            if (tabs.Count == 0) return;   // 웹 엔진이 시작되기 전이면 지난번 탭을 지우지 않는다
+            if (!B("save_history"))
+            {
+                savedTabs = null;
+                if (session.Remove("tabs")) SaveData();
+                return;
+            }
+            // 화면이 막 만들어져 아직 빈 주소이면 열려고 한 주소로
+            var urls = tabs.Select(t => t.Url == "" || t.Url == "about:blank" ? t.Pending ?? "" : t.Url).Where(u => u != "").ToArray();
+            string now = string.Join("\n", urls);
+            if (now == savedTabs) return;
+            savedTabs = now;
+            session["tabs"] = urls;
+            SaveData();
+        }
+
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            int n = ActiveDownloads();
+            if (n > 0 && e.CloseReason != CloseReason.WindowsShutDown && e.CloseReason != CloseReason.TaskManagerClosing
+                && MessageBox.Show(this, "내려받는 중인 파일이 " + n + "개 있습니다. 지금 끄면 다운로드가 취소됩니다.\n그래도 끌까요?", App.Name,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            {
+                e.Cancel = true;
+                return;
+            }
             if (fullscreen) SetFullscreen(false);
             var r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
             session["bounds"] = new object[] { r.X, r.Y, r.Width, r.Height, WindowState == FormWindowState.Maximized ? 1 : 0 };
-            if (B("save_history")) session["tabs"] = tabs.Select(t => t.Url).Where(u => u != "" && u != "about:blank").ToArray();
-            else session.Remove("tabs");
+            SaveTabs();
             SaveData();
             AddLog("브라우저 종료");
             base.OnFormClosing(e);
@@ -1625,6 +1712,7 @@ namespace YDBrowser
             if ((sh && code == Keys.F3) || (cs && code == Keys.G)) return () => FindAgain(true);
             if (c && code == Keys.D) return ToggleBookmark;
             if (c && code == Keys.H) return ShowHistory;
+            if (c && code == Keys.J) return ShowDownloads;
             if (c && code == Keys.P) return PrintPage;
             if (c && code == Keys.S) return SavePage;
             if (c && code == Keys.U) return ViewSource;
@@ -1641,6 +1729,7 @@ namespace YDBrowser
 
         // 자체 시험용: 단축키가 무엇에 연결되는지
         public bool HasShortcut(Keys k) { return Shortcut(k) != null; }
+        public List<Tab> TabList { get { return tabs; } }
         public int BookmarkCount { get { return bookmarks.Count; } }
     }
 
@@ -1668,6 +1757,7 @@ namespace YDBrowser
     {
         readonly TextBox home;
         readonly ComboBox engine, startMode, capture;
+        readonly CheckedListBox allow;
         readonly CheckBox saveHistory, allowDownloads, blur, checkUpdates;
 
         static ComboBox Combo(Dictionary<string, string> items, string value)
@@ -1705,6 +1795,9 @@ namespace YDBrowser
             row("다운로드", allowDownloads);
             capture = Combo(Core.CaptureActions, (string)s["capture_tool_action"]);
             row("녹화·원격 프로그램 감지 시", capture);
+            allow = new CheckedListBox { CheckOnClick = true, Width = Ui.S(320), Height = Ui.S(96) };
+            foreach (string name in Core.CaptureLabels) allow.Items.Add(name, ((object[])s["capture_tool_allow"]).Contains(name));
+            row("감지 예외 (체크하면 알리지 않음)", allow);
             blur = new CheckBox { Text = "다른 창으로 전환하면 화면 가리기", AutoSize = true, Checked = (bool)s["blur_on_inactive"] };
             row("화면 보호", blur);
             checkUpdates = new CheckBox { Text = "하루 한 번 새 버전 확인 (GitHub에 접속)", AutoSize = true, Checked = (bool)s["check_updates"] };
@@ -1741,7 +1834,7 @@ namespace YDBrowser
                 { "start_mode", Key(Core.StartModes, startMode) },
                 { "save_history", saveHistory.Checked }, { "downloads", allowDownloads.Checked },
                 { "capture_tool_action", Key(Core.CaptureActions, capture) }, { "blur_on_inactive", blur.Checked },
-                { "check_updates", checkUpdates.Checked },
+                { "check_updates", checkUpdates.Checked }, { "capture_tool_allow", allow.CheckedItems.Cast<object>().ToArray() },
             };
         }
     }
