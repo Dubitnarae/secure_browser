@@ -52,6 +52,9 @@ namespace YDBrowser
         [StructLayout(LayoutKind.Sequential)]
         public struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y; }
 
+        // 사용자가 ⋮ 메뉴에서 캡처 방지를 껐는지. 저장하지 않으므로 시작할 때는 항상 켜짐
+        public static bool ProtectOn = true;
+
         // 창을 캡처에서 빼거나(0x11, Windows 10 2004 이상), 안 되면 캡처 화면을 검게(0x01). 결과 설명, 실패면 null
         public static string ProtectWindow(IntPtr hwnd)
         {
@@ -60,6 +63,7 @@ namespace YDBrowser
 #endif
             try
             {
+                if (!ProtectOn) return SetWindowDisplayAffinity(hwnd, 0) ? "캡처 방지 꺼짐" : null;
                 if (SetWindowDisplayAffinity(hwnd, 0x11)) return "창을 캡처에서 제외";
                 if (SetWindowDisplayAffinity(hwnd, 0x01)) return "캡처 화면을 검게 처리";
             }
@@ -160,7 +164,9 @@ namespace YDBrowser
         readonly List<string> suggestUrls = new List<string>();
         Omnibox omni;
         IconButton backBtn, fwdBtn, reloadBtn;
-        ToolStripMenuItem bmBarItem, logItem;
+        ToolStripMenuItem bmBarItem, logItem, protectItem;
+        readonly Label protectBand = new Label { Dock = DockStyle.Top, Visible = false, BackColor = Ui.Hex("#d93025"), ForeColor = Color.White,
+            TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand, Text = "⚠ 캡처 방지가 꺼져 있습니다. 이 화면이 캡처될 수 있습니다. (여기를 누르면 다시 켜집니다)" };
 
         public MainForm()
         {
@@ -202,6 +208,9 @@ namespace YDBrowser
             Controls.Add(logSplit);
             Controls.Add(logPanel);
             Controls.Add(cover);
+            protectBand.Height = Ui.S(28);
+            protectBand.Click += (s, e) => SetProtection(true);
+            Controls.Add(protectBand);
             Controls.Add(suggest);
             suggest.BringToFront();
 
@@ -336,6 +345,8 @@ namespace YDBrowser
             add("원래 크기", "Ctrl+0", () => Zoom(0));
             add("전체 화면", "F11", ToggleFullscreen);
             m.Items.Add(new ToolStripSeparator());
+            protectItem = add("캡처 방지", "", ToggleProtection);
+            protectItem.Checked = true;
             logItem = add("보안 로그", "", ToggleLogWindow);
             add("설정", "", OpenSettings);
             return m;
@@ -519,6 +530,7 @@ namespace YDBrowser
             AddLog("브라우저 시작 (v" + App.Version + ")");
             if (startupNotice != null) AddLog("⚠️ " + startupNotice);
             string mode = Native.ProtectWindow(Handle);
+            ShowProtection(mode != null);
             if (mode != null) AddLog("화면 캡처 방지 적용됨 (" + mode + ")");
             else
             {
@@ -593,8 +605,15 @@ namespace YDBrowser
             };
             c.NewWindowRequested += OnNewWindow;
             c.DownloadStarting += OnDownloadStarting;
+            // 예전에 거부한 기록이 프로필에 남아 있으면 요청 이벤트가 다시 오지 않으므로 미리 허용해 둔다
+            await c.Profile.SetPermissionStateAsync(CoreWebView2PermissionKind.ClipboardRead, Core.RemoteDesktopOrigin, CoreWebView2PermissionState.Allow);
             c.PermissionRequested += (s, a) =>
             {
+                if (a.PermissionKind == CoreWebView2PermissionKind.ClipboardRead && Core.IsRemoteDesktop(a.Uri))
+                {
+                    a.State = CoreWebView2PermissionState.Allow;   // 원격 컴퓨터와 복사·붙여넣기
+                    return;
+                }
                 // 카메라·마이크·위치 등 권한 요청은 모두 거부
                 a.State = CoreWebView2PermissionState.Deny;
                 string host;
@@ -1170,11 +1189,41 @@ namespace YDBrowser
             catch (UnauthorizedAccessException) { }
         }
 
+        void ToggleProtection()
+        {
+            if (protectItem.Checked && MessageBox.Show(this, "캡처 방지를 끌까요?\n\n끄면 이 창이 캡처·녹화·화면 공유에 그대로 나오고, '화면 가리기' 설정도 잠시 멈춥니다.\n" +
+                "프로그램을 다시 시작하면 자동으로 켜집니다.", "보안 경고", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            SetProtection(!protectItem.Checked);
+        }
+
+        void SetProtection(bool on)
+        {
+            Native.ProtectOn = on;
+            bool done = Native.ProtectWindow(Handle) != null;
+            if (!done) Native.ProtectOn = true;
+            ShowProtection(done ? on : !on);
+            UpdateCover();
+            AddLog(done ? (on ? "화면 캡처 방지 켬" : "⚠️ 화면 캡처 방지 끔") : "⚠️ 화면 캡처 방지를 " + (on ? "켜지" : "끄지") + " 못했습니다");
+            if (!done) FlashAlert("캡처 방지를 " + (on ? "켜지" : "끄지") + " 못했습니다.");
+        }
+
+        void ShowProtection(bool on)
+        {
+            protectItem.Checked = on;
+            protectBand.Visible = !on;
+        }
+
         void OnCaptureKey()
         {
             double now = clock.Elapsed.TotalSeconds;
             if (now - lastCaptureKey < 0.5) return;   // 누름·뗌 두 번 오는 것을 한 번으로
             lastCaptureKey = now;
+            if (!Native.ProtectOn)   // 일부러 끈 동안에는 알리기만 하고 캡처한 그림은 지우지 않는다
+            {
+                AddLog("⚠️ 캡처 감지 (PrintScreen, 캡처 방지 꺼짐)");
+                FlashAlert("⚠ 캡처 방지가 꺼져 있어 화면이 캡처되었습니다.");
+                return;
+            }
             AddLog("⚠️ 캡처 시도 감지 (PrintScreen)");
             if (!logPanel.Visible) ToggleLogWindow();
             FlashAlert("🚨 보안 경고: 캡처 동작 감지!");
@@ -1224,7 +1273,7 @@ namespace YDBrowser
         {
             string text = captureCoverText;
             if (text == "" && inactiveCover) text = "🔒 다른 창으로 전환되어 화면을 가렸습니다.\n\n이 창을 클릭하면 다시 표시됩니다.";
-            bool on = text != "";
+            bool on = text != "" && Native.ProtectOn;
             if (on) cover.Text = text;
             if (cover.Visible == on) return;
             page.Visible = !on;   // 웹 화면을 숨겨야 가림막 뒤로 비치지 않는다
@@ -1306,6 +1355,9 @@ namespace YDBrowser
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             Action a = Shortcut(keyData);
+            // 원격 화면을 조작하는 중이면 단축키를 원격 컴퓨터로 보낸다 (빠져나올 수 있게 F11 만 남김)
+            if (keyData != Keys.F11 && current != null && Core.IsRemoteDesktop(current.Url)
+                && !omni.Box.ContainsFocus && !findBar.ContainsFocus) a = null;
             if (a != null) { a(); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
         }

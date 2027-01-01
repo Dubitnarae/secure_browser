@@ -139,6 +139,15 @@ namespace YDBrowser
             return false;
         }
 
+        public const string RemoteDesktopOrigin = "https://remotedesktop.google.com";
+
+        // Chrome 원격 데스크톱 웹 주소인지 (클립보드 허용·단축키 전달은 여기에만)
+        public static bool IsRemoteDesktop(string url)
+        {
+            Uri u;
+            return Uri.TryCreate(url, UriKind.Absolute, out u) && u.GetLeftPart(UriPartial.Authority) == RemoteDesktopOrigin;
+        }
+
         // 주소 앞에 보여줄 연결 상태 표시: (아이콘, 설명)
         public static string[] SecurityIcon(string url)
         {

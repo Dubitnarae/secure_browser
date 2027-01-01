@@ -14,8 +14,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("YD Browser")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.1.0.0")]
 
 namespace YDBrowser
 {
@@ -64,6 +64,7 @@ namespace YDBrowser
     // 자체 시험 — 파이썬판 test_core.py 를 옮긴 것. 실패하면 build.ps1 이 빌드를 막는다
     static class SelfTest
     {
+        [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
         static int fails;
         static readonly StringBuilder log = new StringBuilder();
 
@@ -116,8 +117,11 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.0", "1.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.0", "버전 표기 " + App.Version);
+            Check(App.Version == "2.1", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
+            Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
+                && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
+                && !Core.IsRemoteDesktop("https://remotedesktop.google.com:8443/") && !Core.IsRemoteDesktop(""), "원격 데스크톱 주소 구분");
             Check(App.Author == "KIM YEONGDO", "개발자 표기");
         }
 
@@ -194,7 +198,12 @@ namespace YDBrowser
                 Check(f.HasShortcut(Keys.Control | Keys.T) && f.HasShortcut(Keys.Control | Keys.Shift | Keys.T) && f.HasShortcut(Keys.F5)
                     && f.HasShortcut(Keys.Control | Keys.D9) && f.HasShortcut(Keys.Alt | Keys.Left), "단축키 연결");
                 Check(!f.HasShortcut(Keys.Control | Keys.S) && !f.HasShortcut(Keys.Control | Keys.P) && !f.HasShortcut(Keys.Control | Keys.U), "저장·인쇄·소스 보기 없음");
-                Check(Native.ProtectWindow(h) != null, "캡처 방지 적용");
+                uint a;
+                Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a != 0, "캡처 방지 적용");
+                Native.ProtectOn = false;
+                Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a == 0, "캡처 방지 끄기");
+                Native.ProtectOn = true;
+                Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a != 0, "캡처 방지 다시 켜기");
             }
         }
     }
