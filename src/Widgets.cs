@@ -31,7 +31,7 @@ namespace YDBrowser
             return Hex(Dark && DarkOf.TryGetValue(light, out dark) ? dark : light);
         }
 
-        [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string ids);
+        [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string ids);
 
         // 대화 상자 안의 입력칸·목록·단추를 어둡게 (글자색과 바탕은 창에서 물려받는다)
         public static void Darken(Control parent)
@@ -172,6 +172,73 @@ namespace YDBrowser
                 }
             TextRenderer.DrawText(g, Text, Font, ClientRectangle, Ui.T(Enabled ? Fore : "#c4c7cc"),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        }
+    }
+
+    // 새 탭 화면의 큰 단추: 색 동그라미 안의 첫 글자와 이름
+    class Tile : Button
+    {
+        static readonly string[] Marks = { "#1967d2", "#b3261e", "#137333", "#8430ce", "#a8480a", "#00696e" };   // 흰 글자가 잘 읽히는 색
+        readonly string sign;
+        readonly Color mark;
+        bool hover;
+
+        public Tile(string title, string url)
+        {
+            bool add = url == "";
+            Text = title;
+            UseMnemonic = false;
+            sign = add ? "+" : title == "" ? "?" : System.Globalization.StringInfo.GetNextTextElement(title).ToUpperInvariant();
+            mark = add ? Ui.Hex("#5f6368") : Ui.Hex(Marks[Core.HostOf(url).Sum(c => c) % Marks.Length]);
+            Size = new Size(Ui.S(124), Ui.S(108));
+            Margin = new Padding(Ui.S(6));
+            Font = Ui.Font;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent.BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int s = Ui.S(48), edge = Ui.S(2);
+            var dot = new Rectangle((Width - s) / 2, Ui.S(16), s, s);
+            using (var p = Ui.Round(new Rectangle(edge, edge, Width - edge * 2 - 1, Height - edge * 2 - 1), Ui.S(10)))
+            {
+                using (var b = new SolidBrush(Ui.T(hover ? "#e8eaed" : "#f1f3f4"))) g.FillPath(b, p);
+                if (Focused) using (var pen = new Pen(Ui.T("#1a73e8"), edge)) g.DrawPath(pen, p);
+            }
+            using (var b = new SolidBrush(mark)) g.FillEllipse(b, dot);
+            using (var f = new Font("Malgun Gothic", 16f, FontStyle.Bold))
+                TextRenderer.DrawText(g, sign, f, dot, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(Ui.S(6), dot.Bottom + Ui.S(6), Width - Ui.S(12), Height - dot.Bottom - Ui.S(10)), Ui.T("#202124"),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        }
+    }
+
+    // 새 탭 화면: 단추를 한 줄에 여섯 개까지 가운데에 놓는다. 내용은 MainForm.FillStart 가 채운다
+    class StartPage : FlowLayoutPanel
+    {
+        public readonly ToolTip Tip = Ui.NewTip();
+
+        public StartPage() { AutoScroll = true; }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            int room = Width - SystemInformation.VerticalScrollBarWidth;   // 세로 막대가 나타나도 줄이 바뀌지 않게 늘 비워 둔다
+            int w = Ui.S(124) + Ui.S(6) * 2, cols = Math.Max(1, Math.Min(6, room / w)), side = Math.Max(0, (room - cols * w) / 2);
+            var pad = new Padding(side, Ui.S(28), side, Ui.S(12));
+            if (Padding != pad) Padding = pad;
+            foreach (var l in Controls.OfType<Label>()) l.MinimumSize = l.MaximumSize = new Size(cols * w - l.Margin.Horizontal, 0);   // 한 줄을 다 차지한다
+            base.OnLayout(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Tip.Dispose();
+            base.Dispose(disposing);
         }
     }
 

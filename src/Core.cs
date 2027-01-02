@@ -22,6 +22,7 @@ namespace YDBrowser
         public const int FolderMenuMax = 30;         // 폴더 메뉴에 보여줄 북마크 수 (수백 개면 메뉴를 여는 데 수십 초 걸린다, 나머지는 목록 창)
         public const int ClosedTabsMax = 10;         // '닫은 탭 다시 열기'로 기억할 탭 수
         public const int SuggestHistoryMax = 300;    // 주소창 추천에 쓸 최근 방문 기록 수
+        public const int OftenMax = 6, OftenMin = 3; // 새 탭에 보여 줄 '자주 간 사이트' 수와, 적어도 간 횟수
         public const long LogMaxBytes = 1000000;     // 보안 로그가 이 크기를 넘으면 새 파일로 교체
         public const int LogKeep = 3;                // 보관할 지난 로그 파일 개수
         public const int CaptureCheckMs = 5000;      // 녹화·원격 프로그램 확인 주기
@@ -361,13 +362,21 @@ namespace YDBrowser
 
         public static bool HasScheme(string text) { return SchemeRe.IsMatch(text); }
 
+        // 적은 글을 이동할 URL로 바꾼다. 주소가 아니면 빈 글자
+        public static string AddressOf(string text)
+        {
+            text = text.Trim();
+            if (HasScheme(text)) return text;
+            if (text.Contains(' ') || !UrlRe.IsMatch(text)) return "";
+            return (LocalRe.IsMatch(text) ? "http://" : "https://") + text;   // 내 컴퓨터/내부망 주소는 보통 https 인증서가 없음
+        }
+
         // 주소창 입력을 이동할 URL로 바꾼다. 주소가 아니면 검색 주소를 돌려준다.
         public static string ResolveInput(string text, string engine = "google")
         {
             text = text.Trim();
-            if (HasScheme(text)) return text;
-            if (!text.Contains(' ') && UrlRe.IsMatch(text))
-                return (LocalRe.IsMatch(text) ? "http://" : "https://") + text;   // 내 컴퓨터/내부망 주소는 보통 https 인증서가 없음
+            string address = AddressOf(text);
+            if (address != "") return address;
             string[] e;
             if (!SearchEngines.TryGetValue(engine, out e)) e = SearchEngines["google"];
             return e[1] + QuotePlus(text);
@@ -430,6 +439,17 @@ namespace YDBrowser
         public static Dictionary<string, object> Bookmark(string title, string url, string folder)
         {
             return new Dictionary<string, object> { { "title", title }, { "url", url }, { "folder", folder } };
+        }
+
+        static readonly Regex SiteRe = new Regex(@"^https?://[^/?#@]+(?=[/?#]|$)", RegexOptions.IgnoreCase);
+
+        // 방문 기록의 주소들에서 자주 간 사이트(https://이름)를 많이 간 것부터. mine: 이미 바로가기에 있는 주소
+        public static List<string> OftenSites(IEnumerable<string> urls, IEnumerable<string> mine)
+        {
+            Func<string, string> name = u => Regex.Replace(HostOf(u), @"^www\.", "");   // naver.com 은 www.naver.com 으로 옮겨 간다
+            var have = new HashSet<string>(mine.Select(name));
+            return urls.Select(u => SiteRe.Match(u).Value.ToLowerInvariant()).Where(s => s != "" && !have.Contains(name(s)))
+                .GroupBy(s => s).Where(g => g.Count() >= OftenMin).OrderByDescending(g => g.Count()).Take(OftenMax).Select(g => g.Key).ToList();
         }
 
         const string TagRest = @"(?>(?:""[^""]*""|[^"">])*)>";   // 따옴표 안의 > 는 태그 끝이 아니다

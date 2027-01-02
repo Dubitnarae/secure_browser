@@ -20,6 +20,7 @@ namespace YDBrowser
     class Tab
     {
         public WebView2 View = NewView();
+        public StartPage Start;  // 새 탭 화면 (내 바로가기). 사이트를 열 때까지 웹 화면을 덮는다
         public string Title = "새 탭";
         public Image Icon;
         public bool Loading;
@@ -375,6 +376,7 @@ namespace YDBrowser
         readonly string settingsFile, dataFile, logFile;
         public Dictionary<string, object> Settings;
         List<Dictionary<string, object>> bookmarks = new List<Dictionary<string, object>>();
+        List<Dictionary<string, object>> shortcuts = new List<Dictionary<string, object>>();   // 새 탭의 내 바로가기 (title, url)
         List<Dictionary<string, object>> history = new List<Dictionary<string, object>>();
         Dictionary<string, object> session = new Dictionary<string, object>();
         string startupNotice;
@@ -540,6 +542,7 @@ namespace YDBrowser
             logHead.BackColor = Ui.T("#f1f3f4");
             if (!statusTimer.Enabled) ResetStatusColor();
             omni.Restyle();
+            RefreshStarts();
             if (IsHandleCreated) Native.DarkTitle(Handle, Ui.Dark);
             Invalidate(true);
         }
@@ -565,6 +568,7 @@ namespace YDBrowser
             {
                 var d = Core.LoadStore(dataFile);
                 bookmarks = Items(d, "bookmarks", "url", "title");
+                shortcuts = Items(d, "shortcuts", "url", "title");
                 history = Items(d, "history", "url", "time");
                 object s;
                 if (d.TryGetValue("zoom", out s)) zooms = Core.ReadZooms(s);
@@ -596,7 +600,7 @@ namespace YDBrowser
         {
             if (dataLocked) return false;
             if (history.Count > Core.MaxHistory) history = history.Skip(history.Count - Core.MaxHistory).ToList();
-            var data = new Dictionary<string, object> { { "bookmarks", bookmarks }, { "history", history }, { "session", session },
+            var data = new Dictionary<string, object> { { "bookmarks", bookmarks }, { "shortcuts", shortcuts }, { "history", history }, { "session", session },
                 { "zoom", zooms.Where(z => !zoomUnsaved.Contains(z.Key)).ToDictionary(z => z.Key, z => z.Value) } };
             bool encrypted;
             try { encrypted = Core.DumpStore(dataFile, data); }
@@ -677,6 +681,7 @@ namespace YDBrowser
             m.Items.Add(new ToolStripSeparator());
             add("북마크 목록", "", ShowBookmarks);
             add("북마크 가져오기…", "", ImportBookmarks);
+            add("내 바로가기에 더하기…", "", AddPageShortcut);
             add("백업 만들기…", "", MakeBackup);
             add("백업 불러오기…", "", RestoreBackup);
             bmBarItem = add("북마크바 표시", "Ctrl+Shift+B", ToggleBookmarkBar);
@@ -1119,7 +1124,13 @@ namespace YDBrowser
                 return null;
             }
             var t = new Tab(isPrivate);
-            if (load) t.Pending = url ?? S("home_url");
+            if (load) t.Pending = url;
+            if (load && url == null)
+            {
+                webHost.Controls.Add(t.Start = new StartPage { Visible = false });
+                t.Start.MouseDown += (s, e) => ClickStart(t);
+                FillStart(t);
+            }
             tabs.Insert(index < 0 || index > tabs.Count ? tabs.Count : Math.Max(index, tabs.Count(x => x.Pinned)), t);
             StartView(t);
             if (switchTo || current == null) Select(t);
@@ -1234,7 +1245,151 @@ namespace YDBrowser
             UpdateReloadButton();
             UpdateNavButtons();
             if (findBar.Visible) FindText(findInput.Text, false, true);
-            if (!locked && !omni.Box.Focused && t.Url != "" && !t.View.ContainsFocus) t.View.Focus();
+            if (locked) return;
+            if (t.Start != null)
+            {
+                if (!t.Start.ContainsFocus) FocusUrlBar();   // 새 탭은 바로 주소나 찾을 말을 칠 수 있게
+            }
+            else if ((!omni.Box.Focused || (old != null && old.Start != null)) && t.Url != "" && !t.View.ContainsFocus) t.View.Focus();
+        }
+
+        // ---------- 새 탭 화면 (내 바로가기) ----------
+        void RefreshStarts() { foreach (var t in tabs.Where(t => t.Start != null)) FillStart(t); }
+
+        void FillStart(Tab t)
+        {
+            var p = t.Start;
+            bool focus = p.ContainsFocus;
+            p.SuspendLayout();
+            p.Tip.RemoveAll();
+            foreach (Control c in p.Controls.Cast<Control>().ToList()) c.Dispose();
+            p.BackColor = Ui.T("#ffffff");
+            Ui.SetWindowTheme(p.Handle, Ui.Dark ? "DarkMode_Explorer" : null, null);   // 스크롤 막대
+            Action<string, float, string> label = (text, size, color) =>
+            {
+                var l = new Label { Text = text, AutoSize = true, Font = new Font("Malgun Gothic", size), ForeColor = Ui.T(color), Margin = new Padding(Ui.S(8), Ui.S(4), Ui.S(8), Ui.S(4)) };
+                l.MouseDown += (s, e) => ClickStart(t);
+                p.Controls.Add(l);
+            };
+            Func<string, string, ProtectedMenu> tile = (title, url) =>
+            {
+                var b = new Tile(title, url);
+                var m = new ProtectedMenu { Font = Ui.Font, ShowImageMargin = false };
+                p.Tip.SetToolTip(b, title + "\n" + url);
+                b.Click += (s, e) => { Navigate(t, url); t.View.Focus(); };
+                b.MouseUp += (s, e) => { if (e.Button == MouseButtons.Middle) NewTab(url, isPrivate: t.Private); };
+                m.Items.Add("새 탭에서 열기", null, (s, e) => NewTab(url, isPrivate: t.Private));
+                b.ContextMenuStrip = m;
+                p.Controls.Add(b);
+                return m;
+            };
+            label("내 바로가기", 13f, "#202124");
+            label("＋를 눌러 사이트를 더하고, 단추를 우클릭하면 바꾸거나 지울 수 있습니다.", 9f, "#5f6368");
+            foreach (var x in shortcuts)
+            {
+                var item = x;
+                var m = tile((string)x["title"], (string)x["url"]);
+                m.Items.Add("이름·주소 바꾸기…", null, (s, e) => EditShortcut(item, (string)item["title"], (string)item["url"]));
+                m.Items.Add("바로가기 삭제", null, (s, e) =>
+                {
+                    shortcuts.Remove(item);
+                    ShortcutsChanged("바로가기를 삭제했습니다.");
+                });
+            }
+            var add = new Tile("바로가기 더하기", "");
+            add.Click += (s, e) => BeginInvoke((Action)(() => EditShortcut(null, "", "")));   // 단추를 새로 만들므로 누른 일이 끝난 뒤에
+            p.Controls.Add(add);
+            var often = t.Private ? new List<string>() : Core.OftenSites(history.Select(h => (string)h["url"]), shortcuts.Select(x => (string)x["url"]));
+            if (often.Count > 0) label("자주 간 사이트", 11f, "#202124");
+            foreach (string site in often)
+            {
+                string url = site, name = site.Substring(site.IndexOf("//") + 2);
+                if (name.StartsWith("www.")) name = name.Substring(4);
+                tile(name, url).Items.Add("내 바로가기에 더하기…", null, (s, e) => EditShortcut(null, name, url));
+            }
+            p.ResumeLayout();
+            if (focus) add.Focus();
+        }
+
+        // 새 탭 화면의 빈 곳을 누름: 화면 분할의 옆 탭이면 고른다. 지금 탭이면 주소창에 쓰던 글을 지우지 않는다
+        void ClickStart(Tab t)
+        {
+            if (t != current) Select(t);
+            else suggest.Visible = false;
+        }
+
+        // 지금 탭에 글을 칠 수 있게 한다. 새 탭 화면이면 가려진 웹 화면 대신 주소창
+        void FocusTab()
+        {
+            if (current.Start != null) FocusUrlBar();
+            else current.View.Focus();
+        }
+
+        void ShortcutsChanged(string done)
+        {
+            bool saved = SaveData();
+            RefreshStarts();
+            ShowMessage(done + (saved ? "" : NotSaved), 3000);
+        }
+
+        void AddPageShortcut()
+        {
+            if (current == null) return;
+            bool blank = IsBlank(current);
+            EditShortcut(null, blank ? "" : current.Title, blank ? "" : current.Url);
+        }
+
+        // 바로가기를 더하거나(old 가 null) 바꾼다
+        void EditShortcut(Dictionary<string, object> old, string name, string url)
+        {
+            string title = old == null ? "바로가기 더하기" : "바로가기 바꾸기";
+            using (var d = new Dialog(title) { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(Ui.S(10)) })
+            {
+                var g = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Dock = DockStyle.Fill };
+                Func<string, string, TextBox> row = (label, text) =>
+                {
+                    var box = new TextBox { Text = text, Width = Ui.S(320), AccessibleName = label };
+                    g.Controls.Add(new Label { Text = label + ":", AutoSize = true, Anchor = AnchorStyles.Left });
+                    g.Controls.Add(box);
+                    return box;
+                };
+                var site = row("주소", url);
+                var call = row("이름", name);
+                var hint = new Label { Text = "주소는 naver.com처럼 적으면 됩니다. 이름을 비우면 사이트 이름을 씁니다.", AutoSize = true, ForeColor = Ui.Sub };
+                g.Controls.Add(hint);
+                g.SetColumnSpan(hint, 2);
+                var ok = new Button { Text = "확인", AutoSize = true };
+                var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
+                ok.Click += (s, e) =>
+                {
+                    url = Core.AddressOf(site.Text);
+                    string wrong = url == "" ? "사이트 주소를 적어 주세요. (예: naver.com)" : shortcuts.Any(x => x != old && (string)x["url"] == url) ? "이미 내 바로가기에 있는 주소입니다." : null;
+                    if (wrong != null) MessageBox.Show(d, wrong, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    else d.DialogResult = DialogResult.OK;
+                };
+                var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Dock = DockStyle.Fill };
+                buttons.Controls.Add(cancel);
+                buttons.Controls.Add(ok);
+                g.Controls.Add(buttons);
+                g.SetColumnSpan(buttons, 2);
+                d.Controls.Add(g);
+                d.AcceptButton = ok;
+                d.CancelButton = cancel;
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                name = call.Text.Trim();
+            }
+            if (name == "") name = Core.SiteName(url) != "" ? Core.SiteName(url) : url;
+            if (old == null) shortcuts.Add(new Dictionary<string, object> { { "title", name }, { "url", url } });
+            else { old["title"] = name; old["url"] = url; }
+            ShortcutsChanged(old == null ? "내 바로가기에 더했습니다. 새 탭을 열면 보입니다." : "바로가기를 바꿨습니다.");
+        }
+
+        // 사이트가 열리면 새 탭 화면을 걷는다
+        void CloseStart(Tab t)
+        {
+            if (t == current && !locked && (t.Start.ContainsFocus || (omni.Box.Focused && omni.Box.Text.Trim() == ""))) t.View.Focus();   // 북마크를 눌러 연 때: 주소창에 주소가 보이고 페이지에 바로 칠 수 있게
+            t.Start.Dispose();
+            t.Start = null;
         }
 
         // 화면에 보이는 탭인지 (지금 탭과, 화면 분할이면 옆 탭)
@@ -1263,12 +1418,18 @@ namespace YDBrowser
             {
                 t.View.Visible = true;
                 t.View.BringToFront();
+                if (t.Start == null) continue;
+                t.Start.Dock = t.View.Dock;
+                t.Start.Bounds = t.View.Bounds;
+                t.Start.Visible = true;
+                t.Start.BringToFront();
             }
             foreach (var t in tabs.Except(panes))
             {
                 // 포커스가 있는 채로 숨기면 창이 다음 화면의 첫 입력칸으로 포커스를 넘겨, 보던 페이지가 맨 위로 올라간다
-                if (!locked && t.View.ContainsFocus) current.View.Focus();
+                if (!locked && HasFocus(t)) current.View.Focus();
                 t.View.Visible = false;
+                if (t.Start != null) t.Start.Visible = false;
             }
             webHost.Invalidate();
         }
@@ -1276,8 +1437,10 @@ namespace YDBrowser
         // 화면 분할에서 옆 화면을 눌렀으면 그 탭이 지금 탭이 된다 (눌러서 포커스가 옮겨 간 것은 웹 화면이 알려 주지 않아 직접 본다)
         void FollowFocus()
         {
-            if (!locked && current != null && current.Mate != null && current.Mate.View.ContainsFocus) Select(current.Mate);
+            if (!locked && current != null && current.Mate != null && HasFocus(current.Mate)) Select(current.Mate);
         }
+
+        static bool HasFocus(Tab t) { return t.View.ContainsFocus || (t.Start != null && t.Start.ContainsFocus); }
 
         // 화면 분할을 끝내거나, t 를 지금 탭과 나란히 놓는다 (t 가 지금 탭이면 새 탭과)
         void ToggleSplit(Tab t)
@@ -1346,7 +1509,7 @@ namespace YDBrowser
             if (tabs.Count == 1)
             {
                 if (!t.Private && !t.Pinned) { Navigate(t, S("home_url")); return; }
-                NewTab(null);   // 시크릿 탭은 정말 닫아야 쿠키가 지워지고, 고정 탭은 시작 페이지로 바뀐 채 고정되지 않게
+                NewTab(S("home_url"));   // 시크릿 탭은 정말 닫아야 쿠키가 지워지고, 고정 탭은 시작 페이지로 바뀐 채 고정되지 않게
             }
             CloseView(t);
         }
@@ -1372,6 +1535,7 @@ namespace YDBrowser
             else Arrange();
             webHost.Controls.Remove(t.View);
             t.View.Dispose();
+            if (t.Start != null) t.Start.Dispose();
             strip.Current = tabs.IndexOf(current);
             strip.Invalidate();
         }
@@ -1538,7 +1702,7 @@ namespace YDBrowser
                 var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
                 var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Anchor = AnchorStyles.Right };
                 buttons.Controls.AddRange(new Control[] { cancel, ok });
-                g.Controls.AddRange(new Control[] { new Label { Text = "방문 기록, 캐시, 쿠키(로그인 정보), 사이트별 화면 크기를 모두 삭제합니다.\n북마크와 설정은 유지됩니다.", AutoSize = true, Margin = new Padding(Ui.S(3), Ui.S(3), Ui.S(3), Ui.S(10)) }, secrets, log, buttons });
+                g.Controls.AddRange(new Control[] { new Label { Text = "방문 기록, 캐시, 쿠키(로그인 정보), 사이트별 화면 크기를 모두 삭제합니다.\n북마크, 내 바로가기, 설정은 유지됩니다.", AutoSize = true, Margin = new Padding(Ui.S(3), Ui.S(3), Ui.S(3), Ui.S(10)) }, secrets, log, buttons });
                 d.Controls.Add(g);
                 d.AcceptButton = ok;
                 d.CancelButton = cancel;
@@ -1554,6 +1718,7 @@ namespace YDBrowser
         async Task ClearData(bool all, bool logs)
         {
             history.Clear();
+            RefreshStarts();   // '자주 간 사이트'
             closedTabs.Clear();
             zooms.Clear();   // 사이트 이름이 남는다
             zoomPrivate.Clear();
@@ -1617,7 +1782,11 @@ namespace YDBrowser
         void OnUrlChanged(Tab t)
         {
             string url = t.Url;
-            if (url != "" && url != "about:blank") t.Pending = url;
+            if (url != "" && url != "about:blank")
+            {
+                t.Pending = url;
+                if (t.Start != null) CloseStart(t);
+            }
             GuardFiles(t);
             ApplyZoom(t);
             if (t == current)
@@ -1670,7 +1839,7 @@ namespace YDBrowser
         void OnTitleChanged(Tab t)
         {
             string title = "";
-            try { if (t.Core != null) title = t.Core.DocumentTitle; } catch (Exception) { }
+            try { if (t.Core != null && t.Start == null) title = t.Core.DocumentTitle; } catch (Exception) { }
             t.Title = title != "" ? title : t.Private ? "새 시크릿 탭" : "새 탭";   // 길면 탭 줄이 알아서 줄여서 보여준다
             if (title != "" && !t.Private && B("save_history"))   // 제목으로 찾을 수 있게 방문 기록에도 적는다 (파일에는 다음 저장 때)
             {
@@ -1811,7 +1980,7 @@ namespace YDBrowser
             findCount.Text = "";
             if (current != null && current.Core != null && findActive) current.Core.Find.Stop();   // 강조 표시 지우기
             findActive = false;
-            if (current != null) current.View.Focus();
+            if (current != null) FocusTab();
         }
 
         async void FindText(string text, bool backward, bool restart)
@@ -2016,7 +2185,7 @@ namespace YDBrowser
             string error = SaveBackup(path, password);
             if (error == null) AddLog("백업 파일 만듦");
             MessageBox.Show(this, error != null ? "백업 파일을 저장하지 못했습니다.\n\n" + error
-                : "백업했습니다. (북마크 " + bookmarks.Count + "개와 설정)\n\n" + path + "\n\n새 PC의 안길에서 ⋮ 메뉴 → '백업 불러오기…'로 여세요. 비밀번호를 잊으면 열 수 없습니다.",
+                : "백업했습니다. (북마크 " + bookmarks.Count + "개, 내 바로가기 " + shortcuts.Count + "개, 설정)\n\n" + path + "\n\n새 PC의 안길에서 ⋮ 메뉴 → '백업 불러오기…'로 여세요. 비밀번호를 잊으면 열 수 없습니다.",
                 "백업 만들기", MessageBoxButtons.OK, error != null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
         }
 
@@ -2026,7 +2195,7 @@ namespace YDBrowser
             Cursor.Current = Cursors.WaitCursor;   // 비밀번호로 열쇠를 만드는 데 1초 안팎 걸린다
             byte[] file = Core.SealBackup(new Dictionary<string, object>
             {
-                { "made", Core.Now() }, { "bookmarks", bookmarks }, { "settings", Settings.Where(kv => !Core.NotInBackup.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value) },
+                { "made", Core.Now() }, { "bookmarks", bookmarks }, { "shortcuts", shortcuts }, { "settings", Settings.Where(kv => !Core.NotInBackup.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value) },
             }, password);
             try
             {
@@ -2073,14 +2242,22 @@ namespace YDBrowser
             } while (data == null);
             object made;
             data.TryGetValue("made", out made);
-            if (MessageBox.Show(this, "이 백업을 불러올까요? (" + made + "에 만듦, 북마크 " + Items(data, "bookmarks", "url", "title").Count + "개)\n\n북마크는 지금 것에 더하고, 설정은 백업할 때의 값으로 바꿉니다.\n화면 잠금 PIN은 바꾸지 않습니다.",
+            if (MessageBox.Show(this, "이 백업을 불러올까요? (" + made + "에 만듦, 북마크 " + Items(data, "bookmarks", "url", "title").Count + "개)\n\n북마크와 내 바로가기는 지금 것에 더하고, 설정은 백업할 때의 값으로 바꿉니다.\n화면 잠금 PIN은 바꾸지 않습니다.",
                 "백업 불러오기", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
             MessageBox.Show(this, ApplyBackup(data), "백업 불러오기");
         }
 
         string ApplyBackup(Dictionary<string, object> data)
         {
+            var have = new HashSet<string>(shortcuts.Select(x => (string)x["url"]));
+            var fresh = Items(data, "shortcuts", "url", "title").Where(x => Core.HasScheme((string)x["url"]) && have.Add((string)x["url"])).ToList();
             string result = MergeBookmarks(Items(data, "bookmarks", "url", "title").Where(b => Core.HasScheme((string)b["url"])).ToList());
+            if (fresh.Count > 0)
+            {
+                shortcuts.AddRange(fresh);
+                result += "\n내 바로가기 " + fresh.Count + "개를 더했습니다." + (SaveData() ? "" : NotSaved);
+                RefreshStarts();
+            }
             object s;
             if (data.TryGetValue("settings", out s) && s is Dictionary<string, object>)
             {
@@ -2111,7 +2288,7 @@ namespace YDBrowser
                 var pass = row("백업 비밀번호");
                 var again = create ? row("한 번 더") : null;
                 wide(new Label { AutoSize = true, MaximumSize = new Size(Ui.S(360), 0), ForeColor = Ui.Sub, Margin = new Padding(Ui.S(3), Ui.S(8), Ui.S(3), Ui.S(4)),
-                    Text = create ? "북마크와 설정을 이 비밀번호로 잠근 파일 하나로 저장합니다. " + Core.BackupPasswordMin + "자 이상으로 정하세요. 잊으면 백업을 열 수 없습니다.\n\n로그인 상태, 저장한 비밀번호, 방문 기록, 열린 탭, 화면 잠금 PIN은 넣지 않습니다."
+                    Text = create ? "북마크, 내 바로가기, 설정을 이 비밀번호로 잠근 파일 하나로 저장합니다. " + Core.BackupPasswordMin + "자 이상으로 정하세요. 잊으면 백업을 열 수 없습니다.\n\n로그인 상태, 저장한 비밀번호, 방문 기록, 열린 탭, 화면 잠금 PIN은 넣지 않습니다."
                         : "백업을 만들 때 정한 비밀번호를 입력하세요." });
                 var ok = new Button { Text = "확인", AutoSize = true };
                 var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
@@ -2198,6 +2375,7 @@ namespace YDBrowser
                     {
                         if (MessageBox.Show(d, "방문 기록을 모두 삭제할까요?\n\n쿠키, 사이트별 화면 크기, 보안 로그까지 지우려면 ⋮ 메뉴의 '인터넷 사용 기록 삭제'를 쓰세요.", "기록 삭제", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
                         history.Clear();
+                        RefreshStarts();
                         bool saved = SaveData();
                         fill();
                         AddLog("방문 기록 삭제" + (saved ? "" : NotSaved));
@@ -2620,7 +2798,7 @@ namespace YDBrowser
             else if (current != null)
             {
                 OnTitleChanged(current);
-                current.View.Focus();
+                FocusTab();
             }
             else Text = App.Name + " - 보안 모드";
         }
