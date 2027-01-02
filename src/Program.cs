@@ -19,8 +19,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("안길")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.14.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.14.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.15.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.15.0.0")]
 
 namespace YDBrowser
 {
@@ -202,7 +202,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.10", "2.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.14", "버전 표기 " + App.Version);
+            Check(App.Version == "2.15", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -226,6 +226,7 @@ namespace YDBrowser
             var visits = new[] { "https://www.Naver.com/a", "https://www.naver.com/b?q=1", "https://www.naver.com", "https://www.naver.com#x", "http://nas:5000/", "http://nas:5000/x", "http://nas:5000/y",
                 "https://mail.test/", "https://mail.test/1", "https://mail.test/2", "https://two.test/", "https://two.test/1", "https://a@bad.test/", "https://a@bad.test/", "https://a@bad.test/", "file:///c:/x", "file:///c:/x", "file:///c:/x", "", "", "" };
             Check(string.Join(" ", Core.OftenSites(visits, new[] { "https://mail.test/inbox" })) == "https://www.naver.com http://nas:5000" && !Core.OftenSites(visits, new[] { "https://naver.com" }).Contains("https://www.naver.com"), "자주 간 사이트: " + string.Join(" ", Core.OftenSites(visits, new string[0])));
+            Check(Core.SiteKey("https://www.Naver.com:443/a") == "naver.com" && Core.SiteKey("about:blank") == "" && Core.SiteKey("") == "", "아이콘·자주 간 사이트의 이름");
             Check(Core.AddressOf(" naver.com/a ") == "https://naver.com/a" && Core.AddressOf("네이버") == "" && Core.AddressOf("") == "" && Core.AddressOf("javascript:alert(1)") == "" && Core.AddressOf("192.168.0.1") == "http://192.168.0.1", "바로가기 주소");
             Core.DumpStore(p, obj);
             byte[] raw = File.ReadAllBytes(p);

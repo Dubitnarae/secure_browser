@@ -443,12 +443,14 @@ namespace YDBrowser
 
         static readonly Regex SiteRe = new Regex(@"^https?://[^/?#@]+(?=[/?#]|$)", RegexOptions.IgnoreCase);
 
+        // 같은 사이트로 보는 이름: naver.com 은 www.naver.com 으로 옮겨 간다
+        public static string SiteKey(string url) { return Regex.Replace(HostOf(url), @"^www\.", ""); }
+
         // 방문 기록의 주소들에서 자주 간 사이트(https://이름)를 많이 간 것부터. mine: 이미 바로가기에 있는 주소
         public static List<string> OftenSites(IEnumerable<string> urls, IEnumerable<string> mine)
         {
-            Func<string, string> name = u => Regex.Replace(HostOf(u), @"^www\.", "");   // naver.com 은 www.naver.com 으로 옮겨 간다
-            var have = new HashSet<string>(mine.Select(name));
-            return urls.Select(u => SiteRe.Match(u).Value.ToLowerInvariant()).Where(s => s != "" && !have.Contains(name(s)))
+            var have = new HashSet<string>(mine.Select(SiteKey));
+            return urls.Select(u => SiteRe.Match(u).Value.ToLowerInvariant()).Where(s => s != "" && !have.Contains(SiteKey(s)))
                 .GroupBy(s => s).Where(g => g.Count() >= OftenMin).OrderByDescending(g => g.Count()).Take(OftenMax).Select(g => g.Key).ToList();
         }
 

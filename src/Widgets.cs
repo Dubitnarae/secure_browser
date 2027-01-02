@@ -181,10 +181,13 @@ namespace YDBrowser
         static readonly string[] Marks = { "#1967d2", "#b3261e", "#137333", "#8430ce", "#a8480a", "#00696e" };   // 흰 글자가 잘 읽히는 색
         readonly string sign;
         readonly Color mark;
+        readonly Bitmap icon;
         bool hover;
+        public Dictionary<string, object> Item;   // 내 바로가기 단추면 그 항목 (끌어 옮길 때 놓은 자리)
 
-        public Tile(string title, string url)
+        public Tile(string title, string url, Bitmap icon)
         {
+            this.icon = icon;
             bool add = url == "";
             Text = title;
             UseMnemonic = false;
@@ -198,6 +201,12 @@ namespace YDBrowser
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && icon != null) icon.Dispose();
+            base.Dispose(disposing);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
@@ -210,8 +219,14 @@ namespace YDBrowser
                 using (var b = new SolidBrush(Ui.T(hover ? "#e8eaed" : "#f1f3f4"))) g.FillPath(b, p);
                 if (Focused) using (var pen = new Pen(Ui.T("#1a73e8"), edge)) g.DrawPath(pen, p);
             }
-            using (var b = new SolidBrush(mark)) g.FillEllipse(b, dot);
-            using (var f = new Font("Malgun Gothic", 16f, FontStyle.Bold))
+            using (var b = new SolidBrush(icon == null ? mark : Color.White)) g.FillEllipse(b, dot);   // 어두운 화면에서도 아이콘이 보이게 흰 바탕
+            if (icon != null)
+            {
+                int side = Ui.S(28);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(icon, new Rectangle(dot.X + (s - side) / 2, dot.Y + (s - side) / 2, side, side));
+            }
+            else using (var f = new Font("Malgun Gothic", 16f, FontStyle.Bold))
                 TextRenderer.DrawText(g, sign, f, dot, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
             TextRenderer.DrawText(g, Text, Font, new Rectangle(Ui.S(6), dot.Bottom + Ui.S(6), Width - Ui.S(12), Height - dot.Bottom - Ui.S(10)), Ui.T("#202124"),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);

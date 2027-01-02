@@ -442,6 +442,8 @@ namespace YDBrowser
         ToolStripMenuItem bmBarItem, logItem, protectItem, splitItem, adItem;
         Dictionary<string, double> zooms = new Dictionary<string, double>();   // 사이트(호스트)별 화면 크기. 원래 크기(1)는 적지 않는다
         readonly Dictionary<string, double> zoomPrivate = new Dictionary<string, double>();   // 시크릿 탭에서 바꾼 크기 (파일에 적지 않는다)
+        Dictionary<string, object> icons = new Dictionary<string, object>();   // 새 탭 단추의 사이트 아이콘: 사이트 이름 → PNG(base64). 바로가기·자주 간 사이트 것만
+        readonly HashSet<string> iconSeen = new HashSet<string>();   // 이번 실행에서 아이콘을 남긴 사이트
         readonly HashSet<string> zoomUnsaved = new HashSet<string>();   // 방문 기록 저장을 끈 동안 생긴 사이트 (파일에 적지 않는다)
         readonly HashSet<string> adAllowPrivate = new HashSet<string>();   // 시크릿 탭에서 광고를 허용한 사이트 (파일에 적지 않는다)
         readonly Label protectBand = new Label { Dock = DockStyle.Top, Visible = false, BackColor = Ui.Hex("#d93025"), ForeColor = Color.White,
@@ -571,6 +573,7 @@ namespace YDBrowser
                 shortcuts = Items(d, "shortcuts", "url", "title");
                 history = Items(d, "history", "url", "time");
                 object s;
+                if (d.TryGetValue("icons", out s) && s is Dictionary<string, object>) icons = (Dictionary<string, object>)s;
                 if (d.TryGetValue("zoom", out s)) zooms = Core.ReadZooms(s);
                 session = d.TryGetValue("session", out s) && s is Dictionary<string, object> ? (Dictionary<string, object>)s : new Dictionary<string, object>();
             }
@@ -600,7 +603,7 @@ namespace YDBrowser
         {
             if (dataLocked) return false;
             if (history.Count > Core.MaxHistory) history = history.Skip(history.Count - Core.MaxHistory).ToList();
-            var data = new Dictionary<string, object> { { "bookmarks", bookmarks }, { "shortcuts", shortcuts }, { "history", history }, { "session", session },
+            var data = new Dictionary<string, object> { { "bookmarks", bookmarks }, { "shortcuts", shortcuts }, { "icons", icons }, { "history", history }, { "session", session },
                 { "zoom", zooms.Where(z => !zoomUnsaved.Contains(z.Key)).ToDictionary(z => z.Key, z => z.Value) } };
             bool encrypted;
             try { encrypted = Core.DumpStore(dataFile, data); }
@@ -1030,6 +1033,7 @@ namespace YDBrowser
             c.NavigationCompleted += (s, a) => OnLoadProgress(t, 100);
             c.FaviconChanged += async (s, a) =>
             {
+                string at = Core.SiteKey(c.Source);
                 try
                 {
                     using (var stream = await c.GetFaviconAsync(CoreWebView2FaviconImageFormat.Png))
@@ -1042,6 +1046,7 @@ namespace YDBrowser
                 }
                 catch (Exception) { t.Icon = null; }
                 strip.Invalidate();
+                if (tabs.Contains(t) && t.Core == c && at == Core.SiteKey(c.Source) && RememberIcon(t, null)) { SaveData(); RefreshStarts(); }   // 받는 사이에 다른 사이트로 갔으면 남기지 않는다
             };
             c.NewWindowRequested += (s, a) => OnNewWindow(t, a);
             // 페이지가 스스로 닫는 창 (로그인 창 등). 이벤트 안에서 바로 없애지 않고 뒤로 미룬다
@@ -1271,9 +1276,9 @@ namespace YDBrowser
                 l.MouseDown += (s, e) => ClickStart(t);
                 p.Controls.Add(l);
             };
-            Func<string, string, ProtectedMenu> tile = (title, url) =>
+            Func<string, string, Tile> tile = (title, url) =>
             {
-                var b = new Tile(title, url);
+                var b = new Tile(title, url, SavedIcon(url));
                 var m = new ProtectedMenu { Font = Ui.Font, ShowImageMargin = false };
                 p.Tip.SetToolTip(b, title + "\n" + url);
                 b.Click += (s, e) => { Navigate(t, url); t.View.Focus(); };
@@ -1281,22 +1286,27 @@ namespace YDBrowser
                 m.Items.Add("새 탭에서 열기", null, (s, e) => NewTab(url, isPrivate: t.Private));
                 b.ContextMenuStrip = m;
                 p.Controls.Add(b);
-                return m;
+                return b;
             };
             label("내 바로가기", 13f, "#202124");
             label("＋를 눌러 사이트를 더하고, 단추를 우클릭하면 바꾸거나 지울 수 있습니다.", 9f, "#5f6368");
             foreach (var x in shortcuts)
             {
                 var item = x;
-                var m = tile((string)x["title"], (string)x["url"]);
+                var b = tile((string)x["title"], (string)x["url"]);
+                var m = b.ContextMenuStrip;
+                int at = shortcuts.IndexOf(item);
+                DragTile(p, b, item);
                 m.Items.Add("이름·주소 바꾸기…", null, (s, e) => EditShortcut(item, (string)item["title"], (string)item["url"]));
                 m.Items.Add("바로가기 삭제", null, (s, e) =>
                 {
                     shortcuts.Remove(item);
                     ShortcutsChanged("바로가기를 삭제했습니다.");
                 });
+                m.Items.Add("앞으로 옮기기", null, (s, e) => MoveShortcut(item, at - 1)).Enabled = at > 0;
+                m.Items.Add("뒤로 옮기기", null, (s, e) => MoveShortcut(item, at + 1)).Enabled = at < shortcuts.Count - 1;
             }
-            var add = new Tile("바로가기 더하기", "");
+            var add = new Tile("바로가기 더하기", "", null);
             add.Click += (s, e) => BeginInvoke((Action)(() => EditShortcut(null, "", "")));   // 단추를 새로 만들므로 누른 일이 끝난 뒤에
             p.Controls.Add(add);
             var often = t.Private ? new List<string>() : Core.OftenSites(history.Select(h => (string)h["url"]), shortcuts.Select(x => (string)x["url"]));
@@ -1305,7 +1315,7 @@ namespace YDBrowser
             {
                 string url = site, name = site.Substring(site.IndexOf("//") + 2);
                 if (name.StartsWith("www.")) name = name.Substring(4);
-                tile(name, url).Items.Add("내 바로가기에 더하기…", null, (s, e) => EditShortcut(null, name, url));
+                tile(name, url).ContextMenuStrip.Items.Add("내 바로가기에 더하기…", null, (s, e) => EditShortcut(null, name, url));
             }
             p.ResumeLayout();
             if (focus) add.Focus();
@@ -1325,8 +1335,96 @@ namespace YDBrowser
             else current.View.Focus();
         }
 
+        // 바로가기 단추를 끌어 다른 바로가기 위에 놓으면 그 자리로 간다
+        void DragTile(StartPage p, Tile b, Dictionary<string, object> item)
+        {
+            Rectangle still = Rectangle.Empty;
+            bool dragged = false;
+            b.MouseDown += (s, e) =>
+            {
+                var d = SystemInformation.DragSize;
+                still = e.Button == MouseButtons.Left ? new Rectangle(e.X - d.Width / 2, e.Y - d.Height / 2, d.Width, d.Height) : Rectangle.Empty;
+                dragged = false;
+            };
+            b.MouseMove += (s, e) =>
+            {
+                if (dragged || still.IsEmpty || still.Contains(e.Location)) return;   // still 은 왼쪽 단추를 누른 동안만 있다
+                dragged = true;
+                b.Cursor = Cursors.SizeAll;
+            };
+            b.MouseUp += (s, e) =>
+            {
+                if (e.Button != MouseButtons.Left) return;
+                still = Rectangle.Empty;
+                if (!dragged) return;
+                dragged = false;
+                b.Cursor = Cursors.Default;
+                var to = p.GetChildAtPoint(p.PointToClient(b.PointToScreen(e.Location))) as Tile;
+                if (to == null || to.Item == null) return;
+                var target = to.Item;
+                BeginInvoke((Action)(() => MoveShortcut(item, shortcuts.IndexOf(target))));   // 단추를 새로 만들므로 누른 일이 끝난 뒤에
+            };
+            b.Item = item;
+        }
+
+        void MoveShortcut(Dictionary<string, object> item, int to)
+        {
+            int from = shortcuts.IndexOf(item);
+            if (from < 0 || to < 0 || to >= shortcuts.Count || to == from) return;
+            shortcuts.RemoveAt(from);
+            shortcuts.Insert(to, item);
+            ShortcutsChanged("바로가기 순서를 바꿨습니다.");
+        }
+
+        // 새 탭 단추에 있는 사이트의 이름들
+        HashSet<string> TileSites()
+        {
+            var mine = shortcuts.Select(x => (string)x["url"]).ToList();
+            return new HashSet<string>(mine.Concat(Core.OftenSites(history.Select(h => (string)h["url"]), mine)).Select(Core.SiteKey));
+        }
+
+        // 열어 본 탭의 아이콘을 단추용으로 남긴다 (따로 받아 오지 않는다). 새로 남겼으면 true
+        bool RememberIcon(Tab t, HashSet<string> sites)
+        {
+            if (t.Private || !B("save_history") || t.Icon == null) return false;
+            string key = Core.SiteKey(t.Url);
+            // 알림 숫자처럼 계속 바뀌는 아이콘은 실행마다 한 번만 새로 남긴다
+            if (key == "" || (icons.ContainsKey(key) && iconSeen.Contains(key)) || !(sites ?? TileSites()).Contains(key)) return false;
+            string png;
+            using (var small = new Bitmap(t.Icon, 32, 32))
+            using (var ms = new MemoryStream())
+            {
+                small.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                png = Convert.ToBase64String(ms.ToArray());
+            }
+            iconSeen.Add(key);
+            object old;
+            if (icons.TryGetValue(key, out old) && png.Equals(old)) return false;
+            icons[key] = png;
+            return true;
+        }
+
+        Bitmap SavedIcon(string url)
+        {
+            object png;
+            if (!icons.TryGetValue(Core.SiteKey(url), out png)) return null;
+            try
+            {
+                using (var ms = new MemoryStream(Convert.FromBase64String(png as string ?? "")))
+                using (var img = Image.FromStream(ms)) return new Bitmap(img);
+            }
+            catch (Exception e)
+            {
+                if (!(e is FormatException || e is ArgumentException)) throw;
+                return null;   // 깨진 값이면 첫 글자로
+            }
+        }
+
         void ShortcutsChanged(string done)
         {
+            var keep = TileSites();
+            foreach (var t in tabs) RememberIcon(t, keep);   // 지금 열어 둔 사이트를 더한 경우
+            foreach (string key in icons.Keys.Where(k => !keep.Contains(k)).ToList()) icons.Remove(key);
             bool saved = SaveData();
             RefreshStarts();
             ShowMessage(done + (saved ? "" : NotSaved), 3000);
@@ -1718,6 +1816,7 @@ namespace YDBrowser
         async Task ClearData(bool all, bool logs)
         {
             history.Clear();
+            icons.Clear();   // 사이트 이름이 남는다
             RefreshStarts();   // '자주 간 사이트'
             closedTabs.Clear();
             zooms.Clear();   // 사이트 이름이 남는다
@@ -2375,6 +2474,7 @@ namespace YDBrowser
                     {
                         if (MessageBox.Show(d, "방문 기록을 모두 삭제할까요?\n\n쿠키, 사이트별 화면 크기, 보안 로그까지 지우려면 ⋮ 메뉴의 '인터넷 사용 기록 삭제'를 쓰세요.", "기록 삭제", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
                         history.Clear();
+                        icons.Clear();
                         RefreshStarts();
                         bool saved = SaveData();
                         fill();
