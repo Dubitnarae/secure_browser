@@ -384,10 +384,14 @@ namespace YDBrowser
         bool locked, startPending, askingPaste, askingHttp, askingFile;   // startPending: 잠긴 채 시작해서 아직 탭을 열지 않음
         int pinFails;
         uint pipPid;   // 화면 속 화면을 지켜보는 웹 엔진의 프로세스 번호
+        bool engineReady;   // Windows 가 새 웹 엔진을 깔았다. 다시 시작해야 쓴다
         readonly HashSet<string> httpAllowed = new HashSet<string>();   // 암호화 안 된 사이트 중 이번 실행 동안 열기로 한 곳
-        double pinWaitUntil, lastIdleCheck, nextUpdateCheck;
+        double pinWaitUntil, lastIdleCheck, nextUpdateCheck, nextEngineAsk;
         readonly System.Windows.Forms.Timer lockTimer = new System.Windows.Forms.Timer { Interval = 250 };   // 잠긴 동안만: 새로 뜬 엔진 창을 닫는다
         public string UpdateStage;   // 창이 닫힌 뒤 바꿔 넣을 새 버전 폴더 (Program.Main 이 처리)
+        public bool RestartMe;       // 창이 닫힌 뒤 프로그램을 다시 켠다
+        public bool ReopenTabs;      // 다시 켜진 것이면 '시작할 때' 설정과 상관없이 보던 탭을 연다
+        public uint EnginePid { get { return pipPid; } }
         string savedTabs, saveError;
         readonly List<KeyValuePair<object, CoreWebView2DownloadOperation>> downloads = new List<KeyValuePair<object, CoreWebView2DownloadOperation>>();   // (시작한 웹 화면, 다운로드)
         bool plainWarned, inactiveCover, findActive;
@@ -923,7 +927,7 @@ namespace YDBrowser
                 if (Native.OurWindowInFront()) BeginInvoke((Action)OnCaptureKey);
             }, Handle, () => BeginInvoke((Action)(() => { if (!locked) ToggleFullscreen(); })));
             var timer = new System.Windows.Forms.Timer { Interval = Core.CaptureCheckMs };
-            timer.Tick += (s, ev) => { CheckIdle(); CheckCaptureTools(); SaveTabs(); SleepTabs(); DailyUpdateCheck(); };
+            timer.Tick += (s, ev) => { CheckIdle(); CheckCaptureTools(); SaveTabs(); SleepTabs(); DailyUpdateCheck(); AskEngineRestart(); };
             timer.Start();
             CheckCaptureTools();
             lockTimer.Tick += (s, ev) => CloseEngineWindows();
@@ -931,7 +935,7 @@ namespace YDBrowser
             {
                 var options = new CoreWebView2EnvironmentOptions { Language = "ko" };
                 env = CoreWebView2Environment.CreateAsync(null, Path.Combine(App.BaseDir, "WebView2Data"), options);
-                await env;
+                (await env).NewBrowserVersionAvailable += (s, ev) => OnNewEngine();
             }
             catch (Exception ex)
             {
@@ -1583,7 +1587,7 @@ namespace YDBrowser
             var urls = new List<string>();
             object o;
             int pinned = 0;
-            bool last = S("start_mode") == "last";
+            bool last = ReopenTabs || S("start_mode") == "last";
             if (session.TryGetValue("tabs", out o) && o is object[])
             {
                 urls = ((object[])o).OfType<string>().Where(u => u != "").Take(Core.MaxTabs).ToList();
@@ -2850,6 +2854,12 @@ namespace YDBrowser
 
         void OnUpdateReply(Task<string> r, bool manual)
         {
+            Action later = () =>
+            {
+                updateWaiting = true;
+                WhenUnlocked(() => { updateWaiting = false; OnUpdateReply(r, false); });
+            };
+            if (!manual && (locked || !CanFocus)) { later(); return; }   // 확인하는 사이에 다른 창이 떴다
             string tag, page, body;
             string[] urls;
             try
@@ -2875,8 +2885,7 @@ namespace YDBrowser
                     "새 버전이 있습니다", MessageBoxButtons.OKCancel, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2);   // 저절로 뜨는 창이라 글을 치던 키(Enter·Y)로 승낙되지 않게
                 if (locked && !manual)   // 답한 것이 아니라 자동으로 잠기며 닫혔다
                 {
-                    updateWaiting = true;
-                    WhenUnlocked(() => { updateWaiting = false; OnUpdateReply(r, false); });
+                    later();
                     return;
                 }
                 if (answer != DialogResult.OK) return;
@@ -2921,6 +2930,32 @@ namespace YDBrowser
             UpdateStage = null;   // 다운로드가 남아 있어 닫기를 취소함
             updating = false;
             ShowMessage("업데이트를 취소했습니다.", 5000);
+        }
+
+        // 며칠씩 켜 두면 Windows 가 웹 엔진을 새로 깔아도 옛 엔진을 계속 쓴다
+        void OnNewEngine()
+        {
+            if (!engineReady) AddLog("웹 엔진 새 버전이 준비됨 - 다시 시작하면 적용됩니다");
+            engineReady = true;
+        }
+
+        // 5초마다. 업데이트 안내와 겹치거나 내려받는 중이면 미루고, '취소'하면 하루 뒤에 다시 묻는다
+        void AskEngineRestart()
+        {
+            if (!engineReady || clock.Elapsed.TotalSeconds < nextEngineAsk || updateWaiting || updating || clearing || restarting) return;
+            if (locked || fullscreen || !CanFocus || !Native.OurWindowInFront() || ActiveDownloads() > 0) return;
+            string lost = !B("save_history") || dataLocked ? "열어 둔 탭은 저장하지 않는 상태라 다시 열리지 않습니다."
+                : "보던 탭은 다시 열립니다." + (tabs.Any(t => t.Private) ? " 시크릿 탭은 다시 열리지 않습니다." : "");
+            var answer = MessageBox.Show(this, "웹 엔진(Microsoft Edge WebView2)의 새 버전이 준비됐습니다. 보안 문제를 고친 것일 수 있으니 다시 시작하는 것이 좋습니다.\n\n" +
+                "지금 다시 시작할까요?\n" + lost + "\n웹 페이지에 쓰던 글은 사라지니 먼저 저장하세요.\n\n'취소'를 눌러도 다음에 프로그램을 켤 때 적용됩니다.",
+                "다시 시작이 필요합니다", MessageBoxButtons.OKCancel, MessageBoxIcon.Information, MessageBoxDefaultButton.Button2);
+            if (locked) return;   // 답한 것이 아니라 자동으로 잠기며 닫혔다 → 잠금을 풀면 다시 묻는다
+            nextEngineAsk = clock.Elapsed.TotalSeconds + 86400;
+            if (answer != DialogResult.OK) return;
+            AddLog("웹 엔진 새 버전 적용 - 다시 시작함");
+            RestartMe = true;
+            Close();
+            if (!IsDisposed) RestartMe = false;   // 그새 시작된 다운로드가 있어 닫기를 취소함
         }
 
         // ---------- 창 상태 ----------
@@ -3133,6 +3168,16 @@ namespace YDBrowser
             var c = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Ui.S(200) };
             foreach (var kv in items) c.Items.Add(kv.Value);
             c.SelectedIndex = Math.Max(0, items.Keys.ToList().IndexOf(value));
+            c.MouseWheel += (s, e) =>   // 창을 굴리다가 포인터 아래의 설정 값이 바뀌지 않게, 대신 창을 굴린다
+            {
+                if (c.DroppedDown) return;
+                ((HandledMouseEventArgs)e).Handled = true;
+                for (var p = c.Parent; p != null; p = p.Parent)
+                {
+                    var area = p as Panel;
+                    if (area != null && area.AutoScroll) area.AutoScrollPosition = new Point(-area.AutoScrollPosition.X, -area.AutoScrollPosition.Y - e.Delta);
+                }
+            };
             return c;
         }
 
@@ -3144,8 +3189,8 @@ namespace YDBrowser
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
             Padding = new Padding(Ui.S(10));
-            // 왼쪽은 일반, 오른쪽은 보안 (한 줄로 세우면 작은 화면에서 아래가 잘린다)
-            var columns = new TableLayoutPanel { AutoSize = true, ColumnCount = 2 };
+            // 왼쪽은 일반, 오른쪽은 보안. 화면보다 크면 이 부분만 굴리고 '저장' 줄은 늘 보인다
+            var columns = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2 };
             var left = new TableLayoutPanel { AutoSize = true, ColumnCount = 2 };
             var right = new TableLayoutPanel { AutoSize = true, ColumnCount = 2 };
             columns.Controls.Add(left);
@@ -3180,7 +3225,7 @@ namespace YDBrowser
             folder.Click += (x, e) => w.OpenDataFolder();
             row("", folder);
             aiSites = SiteBox(s["ai_sites"]);
-            row("더할 AI 사이트\n(한 줄에 하나)", aiSites);   // 오른쪽에 두면 창이 길어져 작은 화면에서 '저장'이 잘린다
+            row("더할 AI 사이트\n(한 줄에 하나)", aiSites);
             adHosts = SiteBox(s["adblock_hosts"]);
             row("더 막을 광고 주소\n(한 줄에 하나)", adHosts);
 
@@ -3221,7 +3266,9 @@ namespace YDBrowser
             blockPip = new CheckBox { Text = "'화면 속 화면' 막기 (캡처 방지가 안 걸리는 창)", AutoSize = true, Checked = (bool)s["block_pip"] };
             row("", blockPip);
 
-            columns.Controls.Add(new Label { Text = App.Name + " v" + App.Version + "\n개발자: " + App.Author, AutoSize = true, ForeColor = Ui.Sub, Margin = new Padding(Ui.S(4), Ui.S(10), Ui.S(4), Ui.S(4)) });
+            var footer = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, Anchor = AnchorStyles.Left | AnchorStyles.Right };
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footer.Controls.Add(new Label { Text = App.Name + " v" + App.Version + "\n개발자: " + App.Author, AutoSize = true, ForeColor = Ui.Sub, Margin = new Padding(Ui.S(4), Ui.S(10), Ui.S(4), Ui.S(4)) });
             var ok = new Button { Text = "저장", DialogResult = DialogResult.OK, AutoSize = true };
             ok.Click += (x, e) =>
             {
@@ -3231,13 +3278,30 @@ namespace YDBrowser
                 MessageBox.Show(this, "'더할 AI 사이트'나 '더 막을 광고 주소'에 주소가 아닌 것이 있습니다.\n\n" + Core.Shorten(wrong, 100) + "\n\nexample.com 처럼 적어 주세요. 회사 안 서버는 http://이름 처럼 적습니다.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             };
             var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
-            var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
+            var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.RightToLeft, Anchor = AnchorStyles.Right | AnchorStyles.Bottom };
             buttons.Controls.Add(cancel);
             buttons.Controls.Add(ok);
-            columns.Controls.Add(buttons);
-            Controls.Add(columns);
+            footer.Controls.Add(buttons);
+            var body = new Panel { AutoScroll = true, Margin = new Padding(0) };
+            body.Controls.Add(columns);
+            var all = new TableLayoutPanel { AutoSize = true, ColumnCount = 1 };
+            all.Controls.Add(body);
+            all.Controls.Add(footer);
+            Controls.Add(all);
+            var screen = Screen.FromControl(w).WorkingArea.Size;
+            var frame = SizeFromClientSize(Size.Empty);
+            body.Size = FitBody(columns.GetPreferredSize(Size.Empty),
+                new Size(screen.Width - frame.Width - Padding.Horizontal - all.Margin.Horizontal, screen.Height - frame.Height - Padding.Vertical - all.Margin.Vertical - footer.GetPreferredSize(Size.Empty).Height - footer.Margin.Vertical));
             AcceptButton = ok;
             CancelButton = cancel;
+        }
+
+        // 화면에 들어가는 크기. 한쪽이 넘치면 그쪽 스크롤 막대가 차지하는 만큼 다른 쪽을 늘린다
+        public static Size FitBody(Size want, Size max)
+        {
+            bool tall = want.Height > max.Height, wide = want.Width + (tall ? SystemInformation.VerticalScrollBarWidth : 0) > max.Width;
+            return new Size(Math.Min(max.Width, want.Width + (tall ? SystemInformation.VerticalScrollBarWidth : 0)),
+                Math.Min(max.Height, want.Height + (wide ? SystemInformation.HorizontalScrollBarHeight : 0)));
         }
 
         // 점이 없는 이름(회사 안 서버)은 http:// 를 붙여 보여 준다. 그래야 다시 저장할 때도 주소로 읽힌다

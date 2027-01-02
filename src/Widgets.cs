@@ -54,6 +54,7 @@ namespace YDBrowser
                     c.ForeColor = T("#202124");
                     SetWindowTheme(c.Handle, "DarkMode_Explorer", null);   // 스크롤 막대. 예전 Windows 에서는 밝은 채로 남는다
                 }
+                if (c is Panel && ((Panel)c).AutoScroll) SetWindowTheme(c.Handle, "DarkMode_Explorer", null);
                 Darken(c);
             }
         }

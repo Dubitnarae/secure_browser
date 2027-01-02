@@ -167,11 +167,12 @@ namespace YDBrowser
             if (!OldFiles(dir).Any(f => f.EndsWith(".exe" + OldSuffix, StringComparison.OrdinalIgnoreCase))) Restore(dir);
         }
 
-        // 창이 닫힌 뒤: 바꾸고 다시 실행한다. 실패하면 알리고 옛 버전을 다시 실행한다
+        // 창이 닫힌 뒤: 바꾸고 다시 실행한다. 실패하면 알리고 옛 버전을 다시 실행한다. stage 가 null 이면 바꾸지 않고 다시 실행만
         public static void Finish(string stage, Mutex mutex)
         {
             string exe = Application.ExecutablePath;
-            try { Swap(stage, App.BaseDir, Path.GetFileName(exe)); }
+            string args = stage == null ? Program.Reopen : "";
+            try { if (stage != null) Swap(stage, App.BaseDir, Path.GetFileName(exe)); }
             catch (Exception e)
             {
                 Core.LogError(e);
@@ -180,12 +181,12 @@ namespace YDBrowser
             mutex.ReleaseMutex();   // 새로 켜지는 쪽이 중복 실행으로 보지 않게
             try
             {
-                try { Process.Start(exe); }
+                try { Process.Start(exe, args); }
                 catch (Exception e)   // 백신 등이 새 exe 를 막음 → 옛 버전으로
                 {
                     Core.LogError(e);
                     Restore(App.BaseDir);
-                    Process.Start(exe);
+                    Process.Start(exe, args);
                 }
             }
             catch (Exception e)

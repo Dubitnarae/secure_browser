@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -18,8 +19,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("안길")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.11.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.11.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.12.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.12.0.0")]
 
 namespace YDBrowser
 {
@@ -46,6 +47,8 @@ namespace YDBrowser
 
     static class Program
     {
+        public const string Reopen = "--reopen";   // 스스로 다시 켤 때: 보던 탭을 연다
+
         [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int v);
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
@@ -57,11 +60,11 @@ namespace YDBrowser
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Native.GuardBoxes();
-            try { return args.Contains("--selftest") ? SelfTest.Run() : Start(); }
+            try { return args.Contains("--selftest") ? SelfTest.Run() : Start(args.Contains(Reopen)); }
             finally { Native.UnguardBoxes(); }
         }
 
-        static int Start()
+        static int Start(bool reopen)
         {
             // 처리되지 않은 오류는 error.log 에 남기고, 프로그램이 갑자기 꺼지지 않게 한다
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -77,12 +80,21 @@ namespace YDBrowser
                 return 0;
             }
             Updater.Cleanup();
-            var form = new MainForm();
+            var form = new MainForm { ReopenTabs = reopen };
             Application.Run(form);
             Native.StopWatching();
-            if (form.UpdateStage != null) Updater.Finish(form.UpdateStage, mutex);
+            if (form.RestartMe) WaitEngineExit((int)form.EnginePid);
+            if (form.UpdateStage != null || form.RestartMe) Updater.Finish(form.UpdateStage, mutex);
             GC.KeepAlive(mutex);
             return 0;
+        }
+
+        // 옛 엔진이 남아 있으면 새로 켠 프로그램이 거기에 붙어 옛 버전을 계속 쓸 수 있다
+        static void WaitEngineExit(int pid)
+        {
+            try { using (var p = Process.GetProcessById(pid)) p.WaitForExit(10000); }
+            catch (ArgumentException) { }   // 이미 꺼짐
+            catch (Exception e) { Core.LogError(e); }   // 기다리지 못해도 다시 켜기는 한다
         }
 
         public static string MutexName(string dir)
@@ -190,7 +202,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.10", "2.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.11", "버전 표기 " + App.Version);
+            Check(App.Version == "2.12", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -486,6 +498,9 @@ namespace YDBrowser
         {
             Check(Native.FreshF11(true, 1000) && !Native.FreshF11(true, 1500) && !Native.FreshF11(true, 1530) && !Native.FreshF11(false, 1600)
                 && Native.FreshF11(true, 1700) && Native.FreshF11(true, 4000) && !Native.FreshF11(false, 4100), "F11 길게 눌러도 한 번만");
+            int bar = SystemInformation.VerticalScrollBarWidth, hbar = SystemInformation.HorizontalScrollBarHeight;
+            Check(SettingsDialog.FitBody(new Size(900, 500), new Size(1000, 600)) == new Size(900, 500) && SettingsDialog.FitBody(new Size(900, 700), new Size(1000, 600)) == new Size(900 + bar, 600)
+                && SettingsDialog.FitBody(new Size(1100, 500), new Size(1000, 600)) == new Size(1000, 500 + hbar) && SettingsDialog.FitBody(new Size(1000, 700), new Size(1000, 600)) == new Size(1000, 600), "설정 창은 화면 안에");
             var times = new List<double>();
             Check(!MainForm.TooManyCrashes(times, 1) && !MainForm.TooManyCrashes(times, 2) && !MainForm.TooManyCrashes(times, 3) && MainForm.TooManyCrashes(times, 4)
                 && !MainForm.TooManyCrashes(times, 100), "계속 멈추면 다시 열기 중단");
