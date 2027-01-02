@@ -186,6 +186,15 @@ namespace YDBrowser
 
         public static bool IsUnder(string host, string domain) { return host == domain || host.EndsWith("." + domain, StringComparison.Ordinal); }
 
+        public const double ZoomMin = 0.25, ZoomMax = 5;
+
+        // 저장 파일의 사이트별 화면 크기. 이상한 값은 버린다
+        public static Dictionary<string, double> ReadZooms(object saved)
+        {
+            return (saved as Dictionary<string, object> ?? new Dictionary<string, object>()).Where(z => z.Value is int || z.Value is decimal || z.Value is double)
+                .ToDictionary(z => z.Key, z => Convert.ToDouble(z.Value)).Where(z => z.Value >= ZoomMin && z.Value <= ZoomMax).ToDictionary(z => z.Key, z => z.Value);
+        }
+
         // 웹 주소의 호스트 (소문자, 웹 주소가 아니면 빈 글자)
         public static string HostOf(string url)
         {

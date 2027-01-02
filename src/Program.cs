@@ -19,8 +19,8 @@ using Microsoft.Web.WebView2.Core;
 [assembly: System.Reflection.AssemblyProduct("안길")]
 [assembly: System.Reflection.AssemblyCompany("KIM YEONGDO")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 KIM YEONGDO")]
-[assembly: System.Reflection.AssemblyVersion("2.12.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("2.12.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.13.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("2.13.0.0")]
 
 namespace YDBrowser
 {
@@ -202,7 +202,7 @@ namespace YDBrowser
         static void VersionsAndIcon()
         {
             Check(Core.IsNewer("v1.10", "1.9") && Core.IsNewer("v2.10", "2.9") && !Core.IsNewer("v1.7", App.Version), "버전 비교");
-            Check(App.Version == "2.12", "버전 표기 " + App.Version);
+            Check(App.Version == "2.13", "버전 표기 " + App.Version);
             Check(Core.SecurityIcon("https://a.com")[0] == "🔒" && Core.SecurityIcon("http://a.com")[0] == "⚠️" && Core.SecurityIcon("about:blank")[0] == "", "연결 표시");
             Check(Core.IsRemoteDesktop("https://remotedesktop.google.com/access/session/x") && !Core.IsRemoteDesktop("http://remotedesktop.google.com/")
                 && !Core.IsRemoteDesktop("https://remotedesktop.google.com.evil.com/") && !Core.IsRemoteDesktop("https://a@evil.com/remotedesktop.google.com")
@@ -220,6 +220,10 @@ namespace YDBrowser
                 { "history", new object[0] }, { "session", new Dictionary<string, object>() },
             };
             Check(Core.DumpStore(p, obj), "암호화 성공");
+            Core.DumpStore(p, new Dictionary<string, object> { { "zoom", new Dictionary<string, object> { { "a.com", 1.25 }, { "b.com", 2 }, { "c.com", 99 }, { "d.com", "x" }, { "e.com", 0 } } } });
+            var zooms = Core.ReadZooms(Core.LoadStore(p)["zoom"]);
+            Check(zooms.Count == 2 && zooms["a.com"] == 1.25 && zooms["b.com"] == 2 && Core.ReadZooms(null).Count == 0, "사이트별 화면 크기 읽기");
+            Core.DumpStore(p, obj);
             byte[] raw = File.ReadAllBytes(p);
             Check(Encoding.ASCII.GetString(raw, 0, 4) == "YDB1" && !Encoding.UTF8.GetString(raw).Contains("secret.example.com"), "파일에 주소가 보이지 않음");
             Func<Dictionary<string, object>, string> title = x => (string)((Dictionary<string, object>)((object[])x["bookmarks"])[0])["title"];
@@ -513,6 +517,7 @@ namespace YDBrowser
                 Check(f.HasShortcut(Keys.Control | Keys.S) && f.HasShortcut(Keys.Control | Keys.P) && f.HasShortcut(Keys.Control | Keys.U)
                     && f.HasShortcut(Keys.Control | Keys.J), "저장·인쇄·소스 보기·다운로드 목록");
                 Check(f.HasShortcut(Keys.Control | Keys.Shift | Keys.N) && f.HasShortcut(Keys.Control | Keys.Alt | Keys.L), "시크릿 탭·화면 잠금");
+                Check(f.HasShortcut(Keys.Control | Keys.Shift | Keys.A), "열린 탭 찾기");
                 uint a;
                 Check(Native.ProtectWindow(h) != null && GetWindowDisplayAffinity(h, out a) && a != 0, "캡처 방지 적용");
                 Native.ProtectOn = false;

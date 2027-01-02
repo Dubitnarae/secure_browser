@@ -438,6 +438,9 @@ namespace YDBrowser
         Omnibox omni;
         IconButton backBtn, fwdBtn, reloadBtn;
         ToolStripMenuItem bmBarItem, logItem, protectItem, splitItem, adItem;
+        Dictionary<string, double> zooms = new Dictionary<string, double>();   // 사이트(호스트)별 화면 크기. 원래 크기(1)는 적지 않는다
+        readonly Dictionary<string, double> zoomPrivate = new Dictionary<string, double>();   // 시크릿 탭에서 바꾼 크기 (파일에 적지 않는다)
+        readonly HashSet<string> zoomUnsaved = new HashSet<string>();   // 방문 기록 저장을 끈 동안 생긴 사이트 (파일에 적지 않는다)
         readonly HashSet<string> adAllowPrivate = new HashSet<string>();   // 시크릿 탭에서 광고를 허용한 사이트 (파일에 적지 않는다)
         readonly Label protectBand = new Label { Dock = DockStyle.Top, Visible = false, BackColor = Ui.Hex("#d93025"), ForeColor = Color.White,
             TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand, Text = "⚠ 캡처 방지가 꺼져 있습니다. 이 화면이 캡처될 수 있습니다. (여기를 누르면 다시 켜집니다)" };
@@ -564,6 +567,7 @@ namespace YDBrowser
                 bookmarks = Items(d, "bookmarks", "url", "title");
                 history = Items(d, "history", "url", "time");
                 object s;
+                if (d.TryGetValue("zoom", out s)) zooms = Core.ReadZooms(s);
                 session = d.TryGetValue("session", out s) && s is Dictionary<string, object> ? (Dictionary<string, object>)s : new Dictionary<string, object>();
             }
             catch (Exception e)
@@ -592,7 +596,8 @@ namespace YDBrowser
         {
             if (dataLocked) return false;
             if (history.Count > Core.MaxHistory) history = history.Skip(history.Count - Core.MaxHistory).ToList();
-            var data = new Dictionary<string, object> { { "bookmarks", bookmarks }, { "history", history }, { "session", session } };
+            var data = new Dictionary<string, object> { { "bookmarks", bookmarks }, { "history", history }, { "session", session },
+                { "zoom", zooms.Where(z => !zoomUnsaved.Contains(z.Key)).ToDictionary(z => z.Key, z => z.Value) } };
             bool encrypted;
             try { encrypted = Core.DumpStore(dataFile, data); }
             catch (Exception e)
@@ -667,6 +672,7 @@ namespace YDBrowser
             add("새 탭", "Ctrl+T", () => NewTab(null));
             add("새 시크릿 탭", "Ctrl+Shift+N", () => NewTab(null, isPrivate: true));
             splitItem = add("화면 분할", "", () => ToggleSplit(current));
+            add("열린 탭 찾기…", "Ctrl+Shift+A", FindTab);
             m.Opening += (s, e) => splitItem.Checked = current != null && current.Mate != null;
             m.Items.Add(new ToolStripSeparator());
             add("북마크 목록", "", ShowBookmarks);
@@ -972,6 +978,10 @@ namespace YDBrowser
                     FollowFocus();
                     act();
                 }));
+            };
+            view.ZoomFactorChanged += (s, a) =>   // Ctrl+휠. 프로그램이 바꾼 크기로는 오지 않는다
+            {
+                if (t.View == view && Math.Abs(view.ZoomFactor - ZoomOf(t)) > 0.001) SetZoom(t, view.ZoomFactor);
             };
             var st = c.Settings;
             st.AreDevToolsEnabled = false;                // 개발자 도구(F12) 막기
@@ -1355,6 +1365,7 @@ namespace YDBrowser
             if (i < 0) return;
             RememberClosed(t);
             tabs.RemoveAt(i);
+            if (!tabs.Any(x => x.Private)) zoomPrivate.Clear();
             var mate = t.Mate;
             EndSplit(t);
             if (t == current) Select(mate ?? tabs[Math.Min(i, tabs.Count - 1)]);
@@ -1527,7 +1538,7 @@ namespace YDBrowser
                 var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, AutoSize = true };
                 var buttons = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Anchor = AnchorStyles.Right };
                 buttons.Controls.AddRange(new Control[] { cancel, ok });
-                g.Controls.AddRange(new Control[] { new Label { Text = "방문 기록, 캐시, 쿠키(로그인 정보)를 모두 삭제합니다.\n북마크와 설정은 유지됩니다.", AutoSize = true, Margin = new Padding(Ui.S(3), Ui.S(3), Ui.S(3), Ui.S(10)) }, secrets, log, buttons });
+                g.Controls.AddRange(new Control[] { new Label { Text = "방문 기록, 캐시, 쿠키(로그인 정보), 사이트별 화면 크기를 모두 삭제합니다.\n북마크와 설정은 유지됩니다.", AutoSize = true, Margin = new Padding(Ui.S(3), Ui.S(3), Ui.S(3), Ui.S(10)) }, secrets, log, buttons });
                 d.Controls.Add(g);
                 d.AcceptButton = ok;
                 d.CancelButton = cancel;
@@ -1544,6 +1555,9 @@ namespace YDBrowser
         {
             history.Clear();
             closedTabs.Clear();
+            zooms.Clear();   // 사이트 이름이 남는다
+            zoomPrivate.Clear();
+            foreach (var t in tabs) ApplyZoom(t);
             var failed = new List<string>();
             if (logs)
             {
@@ -1578,7 +1592,7 @@ namespace YDBrowser
                 FlashAlert("지우지 못한 것이 있습니다: " + string.Join(", ", failed) + ". 프로그램을 다시 시작한 뒤 한 번 더 삭제하세요.", 10000);
                 return;
             }
-            AddLog("인터넷 사용 기록 삭제 (방문 기록, 캐시, 쿠키" + (all ? ", 비밀번호, 자동 완성, 권한" : "") + (logs ? ", 지난 보안 로그" : "") + ")");
+            AddLog("인터넷 사용 기록 삭제 (방문 기록, 캐시, 쿠키, 사이트별 화면 크기" + (all ? ", 비밀번호, 자동 완성, 권한" : "") + (logs ? ", 지난 보안 로그" : "") + ")");
             ShowMessage("인터넷 사용 기록을 삭제했습니다.", 3000);
         }
 
@@ -1605,6 +1619,7 @@ namespace YDBrowser
             string url = t.Url;
             if (url != "" && url != "about:blank") t.Pending = url;
             GuardFiles(t);
+            ApplyZoom(t);
             if (t == current)
             {
                 if (!omni.Box.Focused) ShowUrl(url);
@@ -1847,9 +1862,42 @@ namespace YDBrowser
         void Zoom(double delta)
         {
             if (current == null || current.Core == null) return;
-            double f = delta == 0 ? 1.0 : Math.Min(5.0, Math.Max(0.25, Math.Round(current.View.ZoomFactor + delta, 2)));
-            current.View.ZoomFactor = f;
+            SetZoom(current, delta == 0 ? 1.0 : Math.Min(Core.ZoomMax, Math.Max(Core.ZoomMin, current.View.ZoomFactor + delta)));
+        }
+
+        // 이 탭의 사이트를 볼 크기. 웹 주소가 아니면 지금 크기 그대로
+        double ZoomOf(Tab t)
+        {
+            string host = Core.HostOf(t.Url);
+            double z;
+            if (host == "") return t.View.ZoomFactor;
+            return (t.Private && zoomPrivate.TryGetValue(host, out z)) || zooms.TryGetValue(host, out z) ? z : 1.0;
+        }
+
+        // 크기를 바꾸고 사이트별로 기억한다. 같은 사이트의 다른 탭도 함께 바뀐다
+        void SetZoom(Tab t, double f)
+        {
+            f = Math.Round(f, 2);
+            string host = Core.HostOf(t.Url);
+            t.View.ZoomFactor = f;   // 휠로 바꾼 크기도 다시 정해야 한다. 안 그러면 페이지를 옮길 때 엔진이 되돌린다
+            if (host != "" && t.Private) zoomPrivate[host] = f;
+            else if (host != "")
+            {
+                if (B("save_history")) zoomUnsaved.Remove(host);
+                else if (!zooms.ContainsKey(host)) zoomUnsaved.Add(host);
+                if (f == 1.0) zooms.Remove(host);
+                else zooms[host] = f;
+                SaveData();
+            }
+            foreach (var x in tabs) ApplyZoom(x);
             ShowMessage("화면 크기 " + (int)Math.Round(f * 100) + "%", 2000);
+        }
+
+        void ApplyZoom(Tab t)
+        {
+            if (t.Core == null) return;
+            double z = ZoomOf(t);
+            if (t.View.ZoomFactor != z) t.View.ZoomFactor = z;
         }
 
         // ---------- 북마크 / 기록 ----------
@@ -2148,7 +2196,7 @@ namespace YDBrowser
                     var clear = new Button { Text = "기록 전체 삭제", AutoSize = true };
                     clear.Click += (s, e) =>
                     {
-                        if (MessageBox.Show(d, "방문 기록을 모두 삭제할까요?\n\n쿠키와 보안 로그까지 지우려면 ⋮ 메뉴의 '인터넷 사용 기록 삭제'를 쓰세요.", "기록 삭제", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+                        if (MessageBox.Show(d, "방문 기록을 모두 삭제할까요?\n\n쿠키, 사이트별 화면 크기, 보안 로그까지 지우려면 ⋮ 메뉴의 '인터넷 사용 기록 삭제'를 쓰세요.", "기록 삭제", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
                         history.Clear();
                         bool saved = SaveData();
                         fill();
@@ -2184,6 +2232,48 @@ namespace YDBrowser
                 d.Shown += (s, e) => find.Focus();
                 d.ShowDialog(this);
             }
+        }
+
+        // 열린 탭을 제목이나 주소로 찾아 그 탭으로 간다
+        void FindTab()
+        {
+            Tab chosen = null;
+            using (var d = new Dialog("열린 탭 찾기") { FormBorderStyle = FormBorderStyle.Sizable, MinimizeBox = false, Size = new Size(Ui.S(520), Ui.S(420)), Padding = new Padding(Ui.S(8)) })
+            {
+                var list = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle, HorizontalScrollbar = true, AccessibleName = "열린 탭" };
+                var find = new TextBox { Dock = DockStyle.Top, AccessibleName = "찾을 글자" };
+                var label = new Label { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(0, 0, 0, Ui.S(4)), ForeColor = Ui.Sub, Text = "제목이나 주소로 찾기 (↑·↓로 고르고 Enter)" };
+                var rows = new List<Tab>();   // 목록 줄 → 탭
+                Func<Tab, string> text = t => (t == current ? "[지금 탭] " : "") + (t.Private ? "[시크릿] " : "") + t.Title + "  " + Address(t);
+                Action fill = () =>
+                {
+                    rows = tabs.Where(t => Core.HasWords(t.Title + " " + Address(t), find.Text)).OrderBy(t => t == current).ToList();   // 지금 탭은 맨 뒤
+                    list.Items.Clear();
+                    list.Items.AddRange(rows.Select(text).ToArray<object>());
+                    if (rows.Count > 0) list.SelectedIndex = 0;
+                };
+                fill();
+                find.TextChanged += (s, e) => fill();
+                find.KeyDown += (s, e) =>
+                {
+                    int i = list.SelectedIndex + (e.KeyCode == Keys.Down ? 1 : e.KeyCode == Keys.Up ? -1 : 0);
+                    if (e.KeyCode != Keys.Down && e.KeyCode != Keys.Up) return;
+                    e.Handled = true;
+                    if (i >= 0 && i < rows.Count) list.SelectedIndex = i;
+                };
+                var go = new Button { Text = "이동", AutoSize = true };
+                go.Click += (s, e) => { if (list.SelectedIndex >= 0) { chosen = rows[list.SelectedIndex]; d.DialogResult = DialogResult.OK; } };
+                list.DoubleClick += (s, e) => go.PerformClick();
+                var close = new Button { Text = "닫기", AutoSize = true, DialogResult = DialogResult.Cancel };
+                var bottom = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(Ui.S(6)) };
+                bottom.Controls.AddRange(new Control[] { close, go });
+                d.Controls.AddRange(new Control[] { list, find, label, bottom });
+                d.AcceptButton = go;
+                d.CancelButton = close;
+                d.Shown += (s, e) => find.Focus();
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+            }
+            if (!locked && tabs.Contains(chosen)) Select(chosen);   // 창이 떠 있는 동안 페이지가 스스로 닫은 탭일 수 있다
         }
 
         // 북마크 이름(name 이 null 이면 묻지 않음)과 폴더를 묻는다. 취소하면 null
@@ -3058,6 +3148,7 @@ namespace YDBrowser
             if (cs && code == Keys.N) return () => NewTab(null, isPrivate: true);
             if (k == (Keys.Control | Keys.Alt | Keys.L)) return LockNow;   // Ctrl+Shift+L 은 웹 문서의 왼쪽 정렬
             if (cs && code == Keys.T) return ReopenClosedTab;
+            if (cs && code == Keys.A) return FindTab;
             if (c && (code == Keys.W || code == Keys.F4)) return () => CloseTab(tabs.IndexOf(current));
             if (c && (code == Keys.Tab || code == Keys.PageDown)) return () => SwitchTab(1);
             if ((cs && code == Keys.Tab) || (c && code == Keys.PageUp)) return () => SwitchTab(-1);
